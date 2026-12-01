@@ -138,11 +138,10 @@ scripts/bundle_llama.sh    # 맥 설치파일에 넣을 llama.cpp b12655 llama-s
     - 코드를 쓰기 전에 `docs/설계.md`, `docs/결정기록.md` 관련 결정, `docs/private/요구사항.md`(로컬 참조만)와 **이미 구현된 인접 모듈·기존 코드 패턴·테스트**를 먼저 읽고 프로젝트 구조와 기존 불변식(ID 규칙, 저장 포맷 하위 호환, 파일·잠금·엔진 수명주기, 크로스 플랫폼 제약)을 꼼꼼히 파악한다.
     - 변경 영향 범위와 엣지 케이스(취소·실패 복구, 경로 겹침, 한글·공백 경로, 인코딩, 경계값)를 먼저 정리한 뒤 구현해 추측성 구현·중복 구현·회귀를 막는다.
   - **PR 전 자가 점검**: draft PR을 올리기 전에 작성자가 `spec-reviewer`·`cross-platform-checker` 관점 점검과 경계·회귀 단위 테스트를 먼저 마쳐 1차 리뷰 지적 자체를 최소화한다.
-  - **리뷰어 교차 분산**: 기본 리뷰어를 Codex 한 곳에 고정하지 않고 작성 도구와 다른 모델 간 교차 리뷰를 기본으로 한다.
-    - Claude Code 작성 PR → Antigravity (Gemini)
-    - Antigravity (Gemini) 작성 PR → Claude Code
+  - **리뷰어 분산 (D-085)**: 작성 도구와 다른 모델이 리뷰한다. Antigravity는 워커로만 쓰고 리뷰를 맡지 않는다.
+    - Antigravity 작성 PR → Codex. Codex 한도가 끝나면 Claude Code Sonnet(`/code-review`)
+    - Claude Code 작성 PR → Codex. Codex 한도가 끝나면 draft로 두고 기다린다
     - Codex 작성 PR → Claude Code
-    - Codex는 보안·핵심 파이프라인·네이티브 등 고위험 PR의 1차 리뷰나 한도 여유 시 선택 사용한다.
   - **리뷰 최대 3회 상한 (D-084)**:
     - 1차 본리뷰: 전체 diff 검토. 확실한 문제(P1·명백한 버그·보안·데이터 손실)를 한 번에 묶어 고치고, 취향 지적은 사용자 선택지로 남긴다.
     - 2차 재리뷰: 수정 커밋(`git show`) 중심 회귀·누락 확인. 확실한 문제가 없으면 여기서 draft를 해제한다.
@@ -184,12 +183,20 @@ PR 하나에 코드와 문서를 함께 넣는다. 문서를 다음 PR로 미루
 
 | 도구 | 맡는 일 | 맡지 않는 일 |
 |---|---|---|
-| Antigravity (Gemini) | 작업 분배, UI·검수 화면·일반 기능, 외부 연동 검증, Claude Code PR 교차 리뷰 | 파이프라인·검증기·데이터 모델을 단독으로 바꾸는 일, 자기가 쓴 PR 리뷰 |
-| Antigravity (파트너 Claude/GPT) | 비상용. 한도가 남을 때 아주 단순한 작업(문구·포맷·단순 리팩터링 등) | 규칙에 닿는 변경 |
-| Claude Code | 핵심 구현(여러 모듈이 얽힌 로직, 동시성·보안, 고난도 디버깅), Antigravity·Codex PR 교차 리뷰 | 자기가 쓴 PR 리뷰 |
-| Codex | 고위험 PR(보안·핵심 파이프라인·네이티브) 1차 리뷰(선택), 독립 기능 구현 | 자기가 쓴 PR 리뷰 |
+| Claude Code Opus | 기획·설계(마일스톤 계획, `docs/설계.md`를 바꾸는 결정, 이슈 목록). 큰 작업 중 규칙에 닿는 것(파이프라인·검증기·데이터 모델, 동시성·보안), 고난도 디버깅. Codex가 쓴 PR 리뷰 | 규칙과 무관한 큰 작업, 문서, 단순 기능, 자기가 쓴 PR 리뷰 |
+| Claude Code Sonnet | 허브(작업 분배: 이슈를 워커 지시문으로 바꿔 Orca로 넘기고 결과 확인·병합 판단). 규칙 근처의 작은·중간 작업. Codex 한도가 끝났을 때 Antigravity PR 리뷰 | 큰 구현, 허브 세션 안에서 구현·디버깅, 자기가 쓴 PR 리뷰 |
+| Antigravity Orchestrator (계획 Carbon + 실행 Hydrogen) | 규칙과 무관한 큰 작업(기능, UI·검수 화면, 외부 연동, 큰 리팩터링, 여러 파일 디버깅) | 작업 분배, 리뷰, 파이프라인·검증기·데이터 모델을 단독으로 바꾸는 일 |
+| Antigravity Orchestrator (계획 Neon + 실행 Hydrogen) | 중간 구현, 버그 수정, 기존 코드 테스트 보강 | 위와 같음 |
+| Antigravity Gemini 4 Neon 단독 | 문서 작업, 외부 연동 검증 | 위와 같음 |
+| Antigravity Gemini 4 Hydrogen 단독 (추론 high 이상) | 보일러플레이트, 의존성 올리기(결과를 CI가 확인하는 일만) | 위와 같음 |
+| Antigravity 파트너 Claude(Sonnet·Opus) | 비상용. 한도가 아주 적어 다른 도구 한도가 끝났을 때 문구·포맷 같은 아주 작은 작업만. Orchestrator의 계획·실행 모델로도 고르지 않는다 | 규칙에 닿는 변경, 일반 구현, 리뷰 |
+| Codex | Antigravity·Claude Code가 쓴 PR 리뷰, 남는 한도로 독립 기능 구현 | 자기가 쓴 PR 리뷰 |
 | OpenCode (선택) | 단위 테스트, 린트·타입 정리 같은 자투리 | 규칙에 닿는 변경 |
 
+- 큰 작업은 Opus와 Orchestrator(Carbon)가 맡는다. 규칙에 닿으면 Opus, 아니면 Orchestrator(Carbon)다. Opus 한도가 끝나도 규칙에 닿는 작업을 Antigravity로 넘기지 않고 기다린다(D-085).
+- Orchestrator는 Antigravity 대화 하나 안에서 계획 모델과 실행 모델이 나눠 일하는 방식이고, 병렬 워커가 아니다. 워커 사이 분배는 허브가 한다. 허브는 지시문에 Antigravity 모델을 적는다(예: `agy --model "Orchestrator (Neon)"`). 계획·실행 모델 조합은 Antigravity 설정 `Settings > Models > Orchestrator Settings`에서 바꾼다.
+- Claude Code의 Opus·Sonnet은 claude.ai와 같은 한도를 쓴다. 허브와 워커가 한도를 나눠 쓰므로 Sonnet 워커는 Claude 품질이 필요한 일에만 쓴다.
+- 작업 하나는 워커 하나가 코드·단위 테스트·문서·PR까지 맡는다. 리뷰 지적도 같은 워커가 같은 PR에서 고친다. 코드 변경 없는 문서 작업만 따로 맡긴다.
 - 병렬 워커는 **최대 4개**다.
 - 한 작업은 워크트리 하나, 브랜치 하나를 쓴다.
 - `module-info.java`, `build.gradle.kts`, `CHANGELOG.md`, `docs/설계.md`처럼 여럿이 고치는 파일은 한 워커만 맡는다.
