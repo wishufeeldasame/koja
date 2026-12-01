@@ -39,6 +39,7 @@ class TranslationValidatorTest {
         assertTrue(TranslationValidator.parse(items("r1", "一", "r9", "九"), IDS).error().contains("요청에 없는 id [r9]"));
         assertTrue(TranslationValidator.parse(items("r3", "三", "r1", "一"), IDS).error().contains("순서"));
         assertTrue(TranslationValidator.parse(items("r1", "一", "r3", " "), IDS).error().contains("r3"));
+        assertTrue(TranslationValidator.parse(items("r1", "一", "r3", "\u00a0\u3000"), IDS).error().contains("r3"));
         assertTrue(TranslationValidator.parse("[", IDS).error().contains("JSON"));
         assertTrue(TranslationValidator.parse("{\"items\":[{\"id\":1,\"ja\":\"一\"}]}", List.of("1")).error()
                 .contains("문자열"));
@@ -63,6 +64,7 @@ class TranslationValidatorTest {
         // 검수 화면에서 비운 셀은 빈 문자열로 저장된다.
         assertTrue(TranslationValidator.needsTranslation(row("r1", RowKind.LINE, "가", "")));
         assertTrue(TranslationValidator.needsTranslation(row("r1", RowKind.LINE, "가", " ")));
+        assertTrue(TranslationValidator.needsTranslation(row("r1", RowKind.LINE, "가", "\u00a0")));
         assertFalse(TranslationValidator.needsTranslation(row("r1", RowKind.LINE, " ", null)));
     }
 

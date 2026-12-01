@@ -29,8 +29,7 @@ public final class TranslationValidator {
      * QUESTION_JA와 사람이 채운 ja는 건드리지 않는다.
      */
     public static boolean needsTranslation(Row r) {
-        return (r.kind() == RowKind.LINE || r.kind() == RowKind.QUESTION_KO) && (r.ja() == null || r.ja().isBlank())
-                && r.ko() != null && !r.ko().isBlank();
+        return (r.kind() == RowKind.LINE || r.kind() == RowKind.QUESTION_KO) && blank(r.ja()) && !blank(r.ko());
     }
 
     /** {"items":[{"id","ja"}]}가 요청 id를 같은 순서로 한 번씩 담고 ja가 비지 않을 때만 받아들인다. */
@@ -58,7 +57,7 @@ public final class TranslationValidator {
             return fail(idError(got, ids));
         }
         for (int i = 0; i < ja.size(); i++) {
-            if (ja.get(i).isEmpty()) {
+            if (blank(ja.get(i))) {
                 return fail("행 " + ids.get(i) + "의 ja가 비었습니다.");
             }
         }
@@ -86,6 +85,11 @@ public final class TranslationValidator {
             throw new IllegalArgumentException("없는 행 id입니다: " + ja.keySet().stream().filter(id -> !used.contains(id)).toList());
         }
         return List.copyOf(out);
+    }
+
+    // String.isBlank는 줄 바꿈 없는 공백(U+00A0) 같은 문자를 공백으로 보지 않는다.
+    private static boolean blank(String s) {
+        return s == null || s.codePoints().allMatch(c -> Character.isWhitespace(c) || Character.isSpaceChar(c));
     }
 
     private static String idError(List<String> got, List<String> ids) {
