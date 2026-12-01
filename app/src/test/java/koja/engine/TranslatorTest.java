@@ -205,6 +205,27 @@ class TranslatorTest {
     }
 
     @Test
+    void truncatedOneRowBatchGoesStraightToNoContext() throws Exception {
+        List<Row> rows = new ArrayList<>(lines(3));
+        rows.set(1, new Row("q1", RowKind.QUESTION_JA, null, null, null, "長い質問", List.of(2), List.of()));
+        FakeLlm llm = new FakeLlm() {
+            @Override
+            public Response complete(Request request) throws IOException {
+                if (user(request).contains("直前の文脈")) {
+                    requests.add(request);
+                    throw new OutputTruncatedException("잘림", "", null);
+                }
+                return super.complete(request);
+            }
+        };
+
+        Translator.Result r = Translator.run(llm, rows, SPEAKERS, Glossary.EMPTY, f -> {});
+
+        assertEquals(List.of("r1", "r3", "r3"), llm.requests.stream().map(q -> ids(q).getFirst()).toList());
+        assertEquals("訳r3", r.rows().get(2).ja());
+    }
+
+    @Test
     void firstRowOverflowIsNotResent() throws Exception {
         FakeLlm llm = new FakeLlm() {
             @Override

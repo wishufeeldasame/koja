@@ -54,7 +54,7 @@ public final class Translator {
             boolean overflow = false;
             try {
                 ja = ask(llm, working, batch, speakers, glossary, CONTEXT, st);
-            } catch (ContextLengthExceededException e) {
+            } catch (ContextLengthExceededException | OutputTruncatedException e) {
                 ja = null;
                 overflow = true;
             }
@@ -135,7 +135,7 @@ public final class Translator {
 
     /**
      * 검증을 통과한 번역(batch 순서) 또는 null. 컨텍스트 초과는 같은 요청을 다시 보내지 않고 그대로 던진다(D-067).
-     * 출력 잘림은 묶음이면 검증 실패로 다시 묻고, 행 하나씩이면 던진다.
+     * 출력 잘림은 여러 행 묶음이면 검증 실패로 다시 묻고, 한 행이면 던진다.
      * st가 null이면 행 하나씩 묻는 대체 경로라 한 번만 묻고 통계를 세지 않는다.
      */
     private static List<String> ask(LlmClient llm, List<Row> rows, List<Integer> batch, List<Speaker> speakers,
@@ -158,8 +158,8 @@ public final class Translator {
                 }
                 error = p.error();
             } catch (OutputTruncatedException e) {
-                // 행 하나씩 묻는 경로는 askOne이 문맥을 빼고 다시 묻도록 넘긴다.
-                if (st == null) {
+                // 한 행 요청이 잘리면 앞 문맥이 출력 자리를 먹은 것이라 같은 요청을 다시 보내지 않고 askOne이 문맥을 빼고 묻게 넘긴다.
+                if (batch.size() == 1) {
                     throw e;
                 }
                 error = "出力が長さ制限で切れました。";
