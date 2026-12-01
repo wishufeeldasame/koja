@@ -50,7 +50,14 @@ public final class Translator {
             }
             progress.accept((double) finished / total);
             st[0]++;
-            List<String> ja = ask(llm, working, batch, speakers, glossary, st);
+            List<String> ja;
+            boolean overflow = false;
+            try {
+                ja = ask(llm, working, batch, speakers, glossary, CONTEXT, st);
+            } catch (ContextLengthExceededException e) {
+                ja = null;
+                overflow = true;
+            }
             if (ja != null) {
                 for (int k = 0; k < batch.size(); k++) {
                     fill(working, done, batch.get(k), ja.get(k));
@@ -58,7 +65,9 @@ public final class Translator {
             } else {
                 st[3]++;
                 for (int i : batch) {
-                    List<String> one = ask(llm, working, List.of(i), speakers, glossary, null);
+                    // 한 행 묶음이 넘쳤으면 같은 요청을 다시 보내지 않고 문맥 없이 묻는다(D-067).
+                    List<String> one = askOne(llm, working, i, speakers, glossary,
+                            overflow && batch.size() == 1 ? 0 : CONTEXT);
                     if (one == null) {
                         st[4]++;
                     } else {
@@ -102,12 +111,32 @@ public final class Translator {
         return out;
     }
 
-    /** 검증을 통과한 번역(batch 순서) 또는 null. st가 null이면 행 하나씩 묻는 대체 경로라 한 번만 묻고 통계를 세지 않는다. */
+    /** 행 하나를 한 번 묻는다. 컨텍스트를 넘으면 원문은 그대로 두고 앞 문맥만 빼서 한 번 더 묻는다. */
+    private static List<String> askOne(LlmClient llm, List<Row> rows, int i, List<Speaker> speakers, Glossary glossary,
+            int context) throws IOException, InterruptedException {
+        try {
+            return ask(llm, rows, List.of(i), speakers, glossary, context, null);
+        } catch (ContextLengthExceededException e) {
+            if (context == 0) {
+                return null;
+            }
+        }
+        try {
+            return ask(llm, rows, List.of(i), speakers, glossary, 0, null);
+        } catch (ContextLengthExceededException e) {
+            return null;
+        }
+    }
+
+    /**
+     * 검증을 통과한 번역(batch 순서) 또는 null. 컨텍스트 초과는 같은 요청을 다시 보내지 않고 그대로 던진다(D-067).
+     * st가 null이면 행 하나씩 묻는 대체 경로라 한 번만 묻고 통계를 세지 않는다.
+     */
     private static List<String> ask(LlmClient llm, List<Row> rows, List<Integer> batch, List<Speaker> speakers,
-            Glossary glossary, int[] st) throws IOException, InterruptedException {
+            Glossary glossary, int context, int[] st) throws IOException, InterruptedException {
         List<String> ids = TranslationPrompts.ids(rows, batch);
         String schema = TranslationPrompts.schema(ids);
-        List<Message> base = TranslationPrompts.messages(rows, batch, speakers, glossary, CONTEXT);
+        List<Message> base = TranslationPrompts.messages(rows, batch, speakers, glossary, context);
         List<Message> messages = base;
         int tries = st == null ? 1 : TRIES;
         for (int attempt = 0; attempt < tries; attempt++) {
@@ -124,9 +153,6 @@ public final class Translator {
                 error = p.error();
             } catch (OutputTruncatedException e) {
                 error = "出力が長さ制限で切れました。";
-            } catch (ContextLengthExceededException e) {
-                // 같은 요청은 다시 보내도 넘친다(D-067). 묶음이면 행 하나씩으로 넘어간다.
-                return null;
             }
             if (st != null && attempt < tries - 1) {
                 st[2]++;

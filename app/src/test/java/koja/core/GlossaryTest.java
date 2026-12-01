@@ -71,10 +71,17 @@ class GlossaryTest {
         Files.writeString(dir.resolve("blank.json"), "{\"version\":1,\"terms\":[{\"ko\":\"가\",\"ja\":\" \"}]}",
                 StandardCharsets.UTF_8);
         Files.writeString(dir.resolve("v2.json"), "{\"version\":2,\"terms\":[]}", StandardCharsets.UTF_8);
+        Files.writeString(dir.resolve("noterms.json"), "{\"version\":1,\"term\":[]}", StandardCharsets.UTF_8);
+        Files.writeString(dir.resolve("bool.json"), "{\"version\":1,\"terms\":[{\"ko\":\"가\",\"ja\":false}]}",
+                StandardCharsets.UTF_8);
+        Files.writeString(dir.resolve("empty.json"), "{\"version\":1,\"terms\":[]}", StandardCharsets.UTF_8);
 
         assertThrows(IOException.class, () -> Glossary.load("broken", dir));
         assertThrows(IOException.class, () -> Glossary.load("blank", dir));
         assertThrows(IOException.class, () -> Glossary.load("v2", dir));
+        assertThrows(IOException.class, () -> Glossary.load("noterms", dir));
+        assertThrows(IOException.class, () -> Glossary.load("bool", dir));
+        assertEquals(List.of(), Glossary.load("empty", dir).terms());
         assertThrows(IOException.class, () -> Glossary.load("none", dir));
         assertThrows(IOException.class, () -> Glossary.load("../valorant", dir));
         assertThrows(IOException.class, () -> Glossary.load("Valorant", dir));

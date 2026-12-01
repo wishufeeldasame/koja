@@ -9,6 +9,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
+import tools.jackson.databind.JsonNode;
 
 /**
  * 게임별 용어집(D-012, D-079). 내장 리소스 {@code /glossary/<id>.json}에 사용자 폴더 {@code <id>.json}을 덧씌운다.
@@ -42,10 +43,10 @@ public record Glossary(int version, String id, String name, List<Term> terms) {
         Glossary builtin = null;
         InputStream in = Glossary.class.getResourceAsStream("/glossary/" + id + ".json");
         if (in != null) {
-            builtin = checked(JsonFiles.read(in, "내장 용어집 " + id + ".json", Glossary.class), "내장 용어집 " + id);
+            builtin = parse(JsonFiles.read(in, "내장 용어집 " + id + ".json", JsonNode.class), "내장 용어집 " + id);
         }
         Path file = userDir == null ? null : userDir.resolve(id + ".json");
-        Glossary user = file != null && Files.isRegularFile(file) ? checked(JsonFiles.read(file, Glossary.class), file.toString())
+        Glossary user = file != null && Files.isRegularFile(file) ? parse(JsonFiles.read(file, JsonNode.class), file.toString())
                 : null;
         if (builtin == null && user == null) {
             throw new IOException("용어집을 찾을 수 없습니다: " + id);
@@ -71,15 +72,36 @@ public record Glossary(int version, String id, String name, List<Term> terms) {
         return out;
     }
 
-    private static Glossary checked(Glossary g, String where) throws IOException {
-        if (g == null || g.version() != CURRENT_VERSION) {
+    // 사용자가 손으로 고치는 파일이라 terms 빠짐·문자열 아닌 값을 빈 목록·문자열 변환으로 넘기지 않고 거부한다.
+    private static Glossary parse(JsonNode root, String where) throws IOException {
+        JsonNode version = root == null ? null : root.get("version");
+        if (version == null || !version.isInt() || version.intValue() != CURRENT_VERSION) {
             throw new IOException(where + ": version이 " + CURRENT_VERSION + "이 아닙니다");
         }
-        for (Term t : g.terms()) {
-            if (t == null || t.ko() == null || t.ko().isBlank() || t.ja() == null || t.ja().isBlank()) {
-                throw new IOException(where + ": 용어 항목에 ko·ja가 비었습니다");
-            }
+        JsonNode terms = root.get("terms");
+        if (terms == null || !terms.isArray()) {
+            throw new IOException(where + ": terms 배열이 없습니다");
         }
-        return g;
+        List<Term> out = new ArrayList<>();
+        for (JsonNode t : terms) {
+            if (!nonBlank(t.get("ko")) || !nonBlank(t.get("ja")) || !optionalString(t.get("note"))) {
+                throw new IOException(where + ": 용어 항목의 ko·ja는 비지 않은 문자열이어야 합니다");
+            }
+            out.add(new Term(t.get("ko").asString(), t.get("ja").asString(),
+                    t.get("note") == null || t.get("note").isNull() ? null : t.get("note").asString()));
+        }
+        JsonNode name = root.get("name");
+        if (!optionalString(name)) {
+            throw new IOException(where + ": name은 문자열이어야 합니다");
+        }
+        return new Glossary(CURRENT_VERSION, null, name == null || name.isNull() ? null : name.asString(), out);
+    }
+
+    private static boolean nonBlank(JsonNode n) {
+        return n != null && n.isString() && !n.asString().isBlank();
+    }
+
+    private static boolean optionalString(JsonNode n) {
+        return n == null || n.isNull() || n.isString();
     }
 }

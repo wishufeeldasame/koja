@@ -53,7 +53,7 @@ final class TranslationPrompts {
             user.append('\n');
         }
         int first = batch.getFirst();
-        if (first > 0) {
+        if (first > 0 && context > 0) {
             user.append("直前の文脈:\n");
             for (int i = Math.max(0, first - context); i < first; i++) {
                 Row r = rows.get(i);

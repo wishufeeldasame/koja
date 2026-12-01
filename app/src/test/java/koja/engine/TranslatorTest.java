@@ -160,6 +160,30 @@ class TranslatorTest {
     }
 
     @Test
+    void singleRowOverflowRetriesOnceWithoutContext() throws Exception {
+        List<Row> rows = new ArrayList<>(lines(3));
+        rows.set(1, new Row("q1", RowKind.QUESTION_JA, null, null, null, "長い質問", List.of(2), List.of()));
+        FakeLlm llm = new FakeLlm() {
+            @Override
+            public Response complete(Request request) throws IOException {
+                if (user(request).contains("直前の文脈")) {
+                    requests.add(request);
+                    throw new ContextLengthExceededException("넘침", 9000, 8192);
+                }
+                return super.complete(request);
+            }
+        };
+
+        Translator.Result r = Translator.run(llm, rows, SPEAKERS, Glossary.EMPTY, f -> {});
+
+        // r3 묶음(한 행)이 넘치면 같은 요청을 다시 보내지 않고 문맥 없이 한 번만 더 묻는다.
+        assertEquals(List.of("r1", "r3", "r3"), llm.requests.stream().map(q -> ids(q).getFirst()).toList());
+        assertFalse(user(llm.requests.get(2)).contains("直前の文脈"));
+        assertEquals("訳r3", r.rows().get(2).ja());
+        assertEquals(new Translator.Stats(2, 1, 0, 1, 0), r.stats());
+    }
+
+    @Test
     void putsOnlyMatchingGlossaryTermsInPrompt() throws Exception {
         Glossary g = new Glossary(1, "game", "게임B", List.of(new Glossary.Term("발언1", "発言いち", null),
                 new Glossary.Term("없는말", "ない", null)));

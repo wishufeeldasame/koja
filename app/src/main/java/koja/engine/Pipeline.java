@@ -162,11 +162,11 @@ public final class Pipeline {
                 // 번역은 몇 분 걸린다. 여기서 멈춰도 다음 실행이 구조화를 다시 하지 않게 행을 먼저 저장한다.
                 ProjectStore.save(project, projectFile);
                 if (translator == llm) {
-                    project = translate(project, dir, structuring, glossaryDir, listener);
+                    project = translate(project, projectFile, structuring, glossaryDir, listener);
                 } else {
                     structuring.close();
                     try (LlmSession s = new LlmSession(translator)) {
-                        project = translate(project, dir, s, glossaryDir, listener);
+                        project = translate(project, projectFile, s, glossaryDir, listener);
                     }
                 }
             }
@@ -176,10 +176,16 @@ public final class Pipeline {
     }
 
     /** 7단계: ja가 빈 한국어 행만 번역해 translation.json → project.json 행 ja(D-080). 용어집은 LLM을 열기 전에 읽는다. */
-    private static Project translate(Project p, Path dir, LlmSession llm, Path glossaryDir, Listener listener)
+    private static Project translate(Project p, Path projectFile, LlmSession llm, Path glossaryDir, Listener listener)
             throws IOException, InterruptedException {
+        Path dir = projectFile.toAbsolutePath().getParent();
         checkInterrupt();
         Glossary glossary = Glossary.load(p.glossary(), glossaryDir);
+        // 새 translation.json을 쓰기 전에 옛 완료 표시를 지운다. 사이에 멈추면 옛 표시가 새 파일을 완료로 보이게 한다.
+        if (p.stages() != null && p.stages().containsKey(TRANSLATE)) {
+            p = withoutStages(p, TRANSLATE);
+            ProjectStore.save(p, projectFile);
+        }
         listener.progress(TRANSLATE, -1);
         String engine = EMPTY_TRANSLATE_ENGINE;
         Translator.Result r = null;
@@ -282,6 +288,10 @@ public final class Pipeline {
     /** 다음 실행에서 이 단계를 돌려야 하는지. UI가 그 단계에 필요한 모델만 받는 데 쓴다. */
     public static boolean pending(Path projectFile, Project p, String stage) {
         Path dir = projectFile.toAbsolutePath().getParent();
+        // 행을 다시 만들면 번역 완료 표시도 지우므로 번역도 다시 한다(runStages와 같은 조건).
+        if (TRANSLATE.equals(stage) && rebuildsRows(projectFile, p)) {
+            return true;
+        }
         String file = switch (stage) {
             case STT -> ProjectFiles.STT;
             case TRANSLATE -> ProjectFiles.TRANSLATION;

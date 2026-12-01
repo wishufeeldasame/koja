@@ -505,6 +505,35 @@ class PipelineTest {
     }
 
     @Test
+    void rerunningTranslationClearsOldDoneBeforeAskingAndRowRebuildMakesItPending() throws Exception {
+        Path file = newProject(List.of());
+        Pipeline.Opener<LlmClient> shared = this::fakeSharedLlm;
+        Project p = Pipeline.run(file, FakeStt::new, FakeDiar::new, shared, shared, null, (s, f) -> {});
+        // r2 번역을 비우고 translation.json을 지우면 번역만 다시 돈다.
+        List<Project.Row> rows = new ArrayList<>(p.rows());
+        Project.Row r2 = rows.get(1);
+        rows.set(1, new Project.Row(r2.id(), r2.kind(), r2.startMs(), r2.speakerId(), r2.ko(), null, r2.segIds(), r2.flags()));
+        ProjectStore.save(withRows(p, rows), file);
+        Files.delete(file.resolveSibling(ProjectFiles.TRANSLATION));
+        List<Boolean> doneWhileAsking = new ArrayList<>();
+        Pipeline.Opener<LlmClient> mt = () -> new TranslatorTest.FakeLlm() {
+            @Override
+            public Response complete(Request request) throws IOException {
+                doneWhileAsking.add(ProjectStore.load(file).stages().containsKey(Pipeline.TRANSLATE));
+                return super.complete(request);
+            }
+        };
+
+        Project again = Pipeline.run(file, FakeStt::new, FakeDiar::new, NO_LLM, mt, null, (s, f) -> {});
+
+        assertEquals(List.of(false), doneWhileAsking);
+        assertEquals(List.of("訳r1", "訳r2"), again.rows().stream().map(Project.Row::ja).toList());
+        assertFalse(Pipeline.pending(file, again, Pipeline.TRANSLATE));
+        Files.delete(file.resolveSibling(ProjectFiles.ROWS));
+        assertTrue(Pipeline.pending(file, again, Pipeline.TRANSLATE));
+    }
+
+    @Test
     void missingGlossaryFailsBeforeOpeningTranslatorAndKeepsRows() throws Exception {
         Path file = newProject(List.of());
         Project p0 = ProjectStore.load(file);
