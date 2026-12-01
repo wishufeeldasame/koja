@@ -40,6 +40,7 @@ final class ReviewEdits {
     private static final String KOREAN = "ko";
     private static final String JAPANESE = "ja";
     static final String RESTORED_UNIT_PREFIX = "ru";
+    static final String RESTORED_SEGMENT_PREFIX = "rs";
     private static final Pattern RESTORED_UNIT_TOKEN = Pattern.compile("(?:^|\\+)ru(\\d+)(?=$|_|\\+)");
 
     /** 숨긴 구간 패널에 표시할 항목(전체 STT 구간 또는 rows.json의 일부 무시 단위, D-033·D-073). */
@@ -447,7 +448,8 @@ final class ReviewEdits {
         if (seg == null) {
             throw new IllegalArgumentException("STT 구간 목록에 없는 구간 ID입니다: " + segId);
         }
-        String id = nextRowId(project.rows(), "r" + segId);
+        // rows.json의 UnitRow ID(r1..rN)와 충돌해 거짓 불일치가 생기지 않도록 전용 접두사(rs)와 예약 ID 회피를 함께 쓴다.
+        String id = nextRowId(project.rows(), rowsResult, RESTORED_SEGMENT_PREFIX + segId);
         Row restored = buildRestoredRow(project, id, segId, seg.lang(), seg.speakerId(),
                 seg.text(), seg.ko(), seg.words(), seg.startMs());
         List<Row> rows = insertByTime(project.rows(), restored, segId, byId, rowsResult);
@@ -738,7 +740,18 @@ final class ReviewEdits {
     }
 
     static String nextRowId(List<Row> rows, String base) {
-        Set<String> used = rows.stream().map(Row::id).collect(Collectors.toSet());
+        return nextRowId(rows, null, base);
+    }
+
+    static String nextRowId(List<Row> rows, RowsResult rowsResult, String base) {
+        Set<String> used = rows.stream().map(Row::id).collect(Collectors.toCollection(HashSet::new));
+        if (rowsResult != null) {
+            for (UnitRow ur : rowsResult.rows()) {
+                if (ur.id() != null) {
+                    used.add(ur.id());
+                }
+            }
+        }
         if (!used.contains(base)) {
             return base;
         }

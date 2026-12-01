@@ -466,10 +466,13 @@ final class RowSplitMerge {
             return 0;
         }
         int count = 0;
-        for (int i = 0; i < text.length(); i++) {
-            if (!Character.isWhitespace(text.charAt(i))) {
+        int i = 0;
+        while (i < text.length()) {
+            int cp = text.codePointAt(i);
+            if (!Character.isWhitespace(cp)) {
                 count++;
             }
+            i += Character.charCount(cp);
         }
         return count;
     }

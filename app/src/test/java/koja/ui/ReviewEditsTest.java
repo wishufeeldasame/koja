@@ -629,6 +629,114 @@ class ReviewEditsTest {
     }
 
     @Test
+    void restoringIgnoredSegmentAfterMergeOrHideDoesNotCollideWithRowsJsonUnitRowIds() throws IOException {
+        List<SttSegment> segs = List.of(
+                new SttSegment(1, 1_000, 2_000, "무시된 구간", "ko", "S1",
+                        List.of(new Word(1_000, 1_900, "무시된 구간")), null),
+                new SttSegment(2, 3_000, 4_000, "둘째 구간", "ko", "S1",
+                        List.of(new Word(3_000, 3_900, "둘째 구간")), null),
+                new SttSegment(3, 5_000, 6_000, "셋째 구간", "ko", "S1",
+                        List.of(new Word(5_000, 5_900, "셋째 구간")), null),
+                new SttSegment(4, 7_000, 8_000, "넷째 구간", "ko", "S1",
+                        List.of(new Word(7_000, 7_900, "넷째 구간")), null));
+        List<Unit> units = List.of(
+                new Unit(1, 1, 1_000, 2_000, "ko", "S1", "무시된 구간", segs.get(0).words(), null),
+                new Unit(2, 2, 3_000, 4_000, "ko", "S1", "둘째 구간", segs.get(1).words(), null),
+                new Unit(3, 3, 5_000, 6_000, "ko", "S1", "셋째 구간", segs.get(2).words(), null),
+                new Unit(4, 4, 7_000, 8_000, "ko", "S1", "넷째 구간", segs.get(3).words(), null));
+        RowsResult rowsResult = new RowsResult(
+                StageStore.CURRENT_VERSION,
+                "llama-server/gemma-4-e4b",
+                VideoType.FREE,
+                Map.of("S1", SpeakerRole.INTERVIEWEE),
+                units,
+                List.of(
+                        new UnitRow("r1", RowKind.LINE, List.of(2), List.of()),
+                        new UnitRow("r2", RowKind.LINE, List.of(3), List.of()),
+                        new UnitRow("r3", RowKind.LINE, List.of(3, 4), List.of())),
+                List.of(1));
+
+        // 시나리오 A: r1([2]) + r2([3]) 병합 → r1+m 상태에서 숨긴 구간 1을 되살려도 r1과 충돌하지 않는다.
+        Project scenarioA = new Project(
+                Project.CURRENT_VERSION,
+                new Project.Source("a.mp4", 9_000),
+                new Project.Meta("t", "", List.of()),
+                VideoType.FREE,
+                List.of(new Speaker("S1", "선수A", true)),
+                segs,
+                List.of(
+                        new Row("r1", RowKind.LINE, 3_000L, "S1", "둘째 구간", null, List.of(2), List.of()),
+                        new Row("r2", RowKind.LINE, 5_000L, "S1", "셋째 구간", null, List.of(3), List.of())),
+                List.of(1), "valorant",
+                Map.of(Pipeline.ROWS, new Project.Stage("llama-server/gemma-4-e4b", true)));
+        Project mergedA = RowSplitMerge.mergeRows(scenarioA, 0);
+        Project restoredA = ReviewEdits.restoreIgnoredSegment(mergedA, 1, rowsResult);
+        assertEquals("rs1", restoredA.rows().get(0).id());
+        assertTrue(ReviewEdits.isConsistentWithProject(restoredA, "llama-server/gemma-4-e4b", rowsResult));
+
+        // 시나리오 B: 복수 구간 행 r3([3, 4])을 숨긴 뒤 앞 구간 3만 되살려도 UnitRow r3([3, 4])와 충돌하지 않는다.
+        RowsResult rowsResultB = new RowsResult(
+                StageStore.CURRENT_VERSION,
+                "llama-server/gemma-4-e4b",
+                VideoType.FREE,
+                Map.of("S1", SpeakerRole.INTERVIEWEE),
+                units,
+                List.of(
+                        new UnitRow("r1", RowKind.LINE, List.of(2), List.of()),
+                        new UnitRow("r3", RowKind.LINE, List.of(3, 4), List.of())),
+                List.of(1));
+        Project scenarioB = new Project(
+                Project.CURRENT_VERSION,
+                new Project.Source("a.mp4", 9_000),
+                new Project.Meta("t", "", List.of()),
+                VideoType.FREE,
+                List.of(new Speaker("S1", "선수A", true)),
+                segs,
+                List.of(
+                        new Row("r1", RowKind.LINE, 3_000L, "S1", "둘째 구간", null, List.of(2), List.of()),
+                        new Row("r3", RowKind.LINE, 5_000L, "S1", "셋째 구간 넷째 구간", null, List.of(3, 4), List.of())),
+                List.of(1), "valorant",
+                Map.of(Pipeline.ROWS, new Project.Stage("llama-server/gemma-4-e4b", true)));
+        Project hiddenB = ReviewEdits.hideRow(scenarioB, 1, rowsResultB, true);
+        Project restoredB = ReviewEdits.restoreIgnoredSegment(hiddenB, 3, rowsResultB);
+        assertEquals("rs3", restoredB.rows().get(1).id());
+        assertTrue(ReviewEdits.isConsistentWithProject(restoredB, "llama-server/gemma-4-e4b", rowsResultB));
+
+        // 저장 후 다시 열기와 처리 창 정합성 검사 모두 OK를 유지한다.
+        Path projectFile = tmp.resolve(ProjectFiles.PROJECT);
+        Path rowsFile = tmp.resolve(ProjectFiles.ROWS);
+        StageStore.saveRows(rowsResultB, rowsFile);
+        RowsLoadResult reloaded = ReviewEdits.loadRowsResult(projectFile, restoredB);
+        assertNotNull(reloaded.rows());
+        assertFalse(reloaded.hasWarning());
+        assertEquals(PipelineDialog.RowsFileState.OK, PipelineDialog.inspectRowsFile(projectFile, restoredB).state());
+    }
+
+    @Test
+    void splitPlanCountsCodePointsConsistentlyWhenFirstSegmentHasSurrogatePairs() {
+        // 앞 구간에 보조 평면 문자(𠮷, UTF-16 2단위 / 코드포인트 1개)가 있어도 뒤 행 첫 글자가 앞 행으로 밀리지 않아야 한다.
+        SttSegment seg1 = new SttSegment(1, 1_000, 2_000, "\uD842\uDFB7野", "ko", "S1",
+                List.of(new Word(1_000, 1_900, "\uD842\uDFB7野")), null);
+        SttSegment seg2 = new SttSegment(2, 3_000, 4_000, "家です", "ko", "S1",
+                List.of(new Word(3_000, 3_900, "家です")), null);
+        Project project = new Project(
+                Project.CURRENT_VERSION,
+                new Project.Source("a.mp4", 5_000),
+                new Project.Meta("t", "", List.of()),
+                VideoType.FREE,
+                List.of(new Speaker("S1", "선수A", true)),
+                List.of(seg1, seg2),
+                List.of(new Row("r1+m", RowKind.LINE, 1_000L, "S1", "\uD842\uDFB7野 家 です", null,
+                        List.of(1, 2), List.of())),
+                List.of(), "valorant", Map.of());
+
+        SplitPlan plan = RowSplitMerge.splitPlanAtSegment(project, 0, 1, null);
+        assertFalse(plan.textPreservedFromRow());
+        assertEquals("\uD842\uDFB7野", plan.firstKo());
+        assertEquals("家 です", plan.secondKo());
+    }
+
+    @Test
     void togglesAndClearsFlagsIndividually() {
         Project base = sampleProject();
 
