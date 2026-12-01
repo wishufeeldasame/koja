@@ -1,0 +1,116 @@
+package koja.core;
+
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import koja.core.Project.Row;
+import koja.core.Project.RowKind;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.StreamReadFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+
+/**
+ * 7단계 번역 응답 검증과 반영(D-080). LLM은 행 id와 ja만 돌려주고, 시간·원문·segIds는 코드가 행에서 그대로 옮긴다(절대 규칙 1).
+ */
+public final class TranslationValidator {
+    // 한 객체에 id가 두 번 오면 Jackson은 마지막 값만 남겨 엉뚱한 행이 검증을 통과한다.
+    private static final JsonMapper JSON = JsonMapper.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION).build();
+
+    /** ja는 요청 id 순서. 틀리면 ja가 null이고 error에 다시 물을 때 덧붙일 이유가 있다. */
+    public record Parsed(List<String> ja, String error) {}
+
+    private TranslationValidator() {}
+
+    /**
+     * 번역 대상: 한국어 행 중 원문이 있고 ja가 아직 없는 것. 검수 화면은 비운 셀을 빈 문자열로 저장하므로 공백도 없음으로 본다.
+     * QUESTION_JA와 사람이 채운 ja는 건드리지 않는다.
+     */
+    public static boolean needsTranslation(Row r) {
+        return (r.kind() == RowKind.LINE || r.kind() == RowKind.QUESTION_KO) && blank(r.ja()) && !blank(r.ko());
+    }
+
+    /** {"items":[{"id","ja"}]}가 요청 id를 같은 순서로 한 번씩 담고 ja가 비지 않을 때만 받아들인다. */
+    public static Parsed parse(String content, List<String> ids) {
+        JsonNode items;
+        try {
+            items = JSON.readTree(content).path("items");
+        } catch (JacksonException e) {
+            return fail("JSON이 아닙니다.");
+        }
+        if (!items.isArray()) {
+            return fail("items 배열이 없습니다.");
+        }
+        List<String> got = new ArrayList<>();
+        List<String> ja = new ArrayList<>();
+        for (JsonNode n : items) {
+            // 숫자 1을 문자열 "1"로 바꿔 받아들이지 않는다.
+            if (!n.path("id").isString()) {
+                return fail("id는 문자열이어야 합니다: " + n.path("id"));
+            }
+            got.add(n.path("id").asString());
+            ja.add(n.path("ja").isString() ? n.path("ja").asString().strip() : "");
+        }
+        if (!got.equals(ids)) {
+            return fail(idError(got, ids));
+        }
+        for (int i = 0; i < ja.size(); i++) {
+            if (blank(ja.get(i))) {
+                return fail("행 " + ids.get(i) + "의 ja가 비었습니다.");
+            }
+        }
+        return new Parsed(List.copyOf(ja), null);
+    }
+
+    /**
+     * 번역을 ja에만 넣은 새 행 목록. 번역 대상이 아닌 행(QUESTION_JA, 이미 ja가 있는 행)이나 없는 id를 가리키면 거부한다.
+     */
+    public static List<Row> apply(List<Row> rows, Map<String, String> ja) {
+        Set<String> used = new HashSet<>();
+        List<Row> out = new ArrayList<>(rows.size());
+        for (Row r : rows) {
+            String t = ja.get(r.id());
+            if (t == null) {
+                out.add(r);
+                continue;
+            }
+            if (!needsTranslation(r) || !used.add(r.id())) {
+                throw new IllegalArgumentException("번역 대상이 아닌 행입니다: " + r.id());
+            }
+            out.add(new Row(r.id(), r.kind(), r.startMs(), r.speakerId(), r.ko(), t, r.segIds(), r.flags()));
+        }
+        if (!used.equals(ja.keySet())) {
+            throw new IllegalArgumentException("없는 행 id입니다: " + ja.keySet().stream().filter(id -> !used.contains(id)).toList());
+        }
+        return List.copyOf(out);
+    }
+
+    // String.isBlank는 줄 바꿈 없는 공백(U+00A0) 같은 문자를 공백으로 보지 않는다.
+    private static boolean blank(String s) {
+        return s == null || s.codePoints().allMatch(c -> Character.isWhitespace(c) || Character.isSpaceChar(c));
+    }
+
+    private static String idError(List<String> got, List<String> ids) {
+        Set<String> seen = new HashSet<>();
+        List<String> dup = got.stream().filter(id -> !seen.add(id)).distinct().toList();
+        List<String> missing = ids.stream().filter(id -> !got.contains(id)).toList();
+        List<String> unknown = got.stream().filter(id -> !ids.contains(id)).distinct().toList();
+        List<String> parts = new ArrayList<>();
+        if (!missing.isEmpty()) {
+            parts.add("빠진 id " + missing);
+        }
+        if (!dup.isEmpty()) {
+            parts.add("중복 id " + dup);
+        }
+        if (!unknown.isEmpty()) {
+            parts.add("요청에 없는 id " + unknown);
+        }
+        return (parts.isEmpty() ? "id 순서가 다릅니다" : String.join(", ", parts)) + ".";
+    }
+
+    private static Parsed fail(String error) {
+        return new Parsed(null, error);
+    }
+}

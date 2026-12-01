@@ -14,6 +14,7 @@ public final class ProjectFiles {
     public static final String STT = "stt.json";
     public static final String DIAR = "diar.json";
     public static final String ROWS = "rows.json";
+    public static final String TRANSLATION = "translation.json";
 
     private ProjectFiles() {}
 

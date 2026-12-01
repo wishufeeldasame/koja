@@ -6,6 +6,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.stream.Stream;
 import koja.engine.whisper.WhisperTranscriber;
+import koja.runtime.AppPaths;
 import koja.runtime.ModelStore;
 import koja.runtime.ModelStore.ModelSpec;
 import koja.runtime.WhisperServer;
@@ -67,5 +68,15 @@ public final class LocalEngines {
     /** 5단계 구조화용 llama-server(Gemma 4 E4B, 8K, D-055·D-066). 모델이 없으면 받는다. */
     public static Pipeline.Opener<LlmClient> llm(ModelStore store) {
         return () -> LlamaServerClient.open(store);
+    }
+
+    /** 고른 모델의 llama-server. 구조화·번역에 같은 모델을 쓰면 이 Opener 하나를 둘 다에 넘겨야 서버를 이어 쓴다(D-081). */
+    public static Pipeline.Opener<LlmClient> llm(ModelStore store, LlamaModel model) {
+        return () -> LlamaServerClient.open(store, model, null, null);
+    }
+
+    /** 사용자 용어집 폴더 {@code <데이터 폴더>/glossary}(D-079). */
+    public static Path glossaryDir() {
+        return AppPaths.dataDir().resolve(AppPaths.GLOSSARY_DIR_NAME);
     }
 }

@@ -4,8 +4,6 @@ import java.io.IOException;
 import java.nio.channels.ClosedByInterruptException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -13,9 +11,8 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.DoubleConsumer;
 import koja.core.ClauseSplitter;
+import koja.core.Glossary;
 import koja.core.Project;
-import koja.core.Project.Speaker;
-import koja.core.Project.SttSegment;
 import koja.core.ProjectFiles;
 import koja.core.ProjectStore;
 import koja.core.SegmentRows;
@@ -25,21 +22,26 @@ import koja.core.StageStore.DiarResult;
 import koja.core.StageStore.RowsResult;
 import koja.core.StageStore.SttResult;
 import koja.core.StageStore.Turn;
+import koja.core.TranslationValidator;
 
 /**
  * 단계를 순서대로 하나씩 돌린다: STT → stt.json, 화자 구분 → diar.json, 그 뒤 화자를 구간에 붙이고 행을 만들어 project.json에 저장.
  * LLM을 주면 행은 5단계 구조화(rows.json, D-053~D-055·D-073)로, 안 주면 M2 방식(구간 1개 = 행 1개, D-071)으로 만든다.
  * stages.<단계>.done이고 결과 파일이 있으면 그 단계는 건너뛴다(중간에 멈춘 뒤 다시 돌리기).
  * 행은 STT나 화자 구분을 새로 돌렸거나 stages.rows가 없을 때만 다시 만든다. 그 밖에는 사람이 고친 행을 그대로 둔다.
+ * 번역 LLM을 주면 행 뒤에 7단계 번역(translation.json, D-080·D-081)으로 ja가 빈 한국어 행을 채운다. 행을 다시 만들면 번역도 다시 한다.
  */
 public final class Pipeline {
     public static final String STT = "stt";
     public static final String DIAR = "diar";
     public static final String ROWS = "rows";
+    public static final String TRANSLATE = "translate";
     /** M2 행 만들기(구간 1개 = 행 1개, D-071). M3 구조화가 이 단계를 대신한다. */
     static final String ROWS_ENGINE = "segment-1to1";
     /** 발언이 없어 LLM 없이 만든 빈 구조화 결과. */
     static final String EMPTY_ROWS_ENGINE = "structure-empty";
+    /** 번역할 행이 없어 LLM 없이 끝낸 번역. */
+    static final String EMPTY_TRANSLATE_ENGINE = "translate-empty";
 
     /** 엔진은 단계 직전에 연다. 서버를 띄우는 데 실패할 수 있어 IOException을 던진다. */
     @FunctionalInterface
@@ -72,12 +74,23 @@ public final class Pipeline {
     /** llm이 null이면 M2 행 만들기. 아니면 행을 만들 때 5단계 구조화를 돌린다(화자 구분 엔진을 내린 뒤 연다, 절대 규칙 5). */
     public static Project run(Path projectFile, Opener<? extends Transcriber> stt, Opener<? extends Diarizer> diar,
             Opener<? extends LlmClient> llm, Listener listener) throws IOException, InterruptedException {
+        return run(projectFile, stt, diar, llm, null, null, listener);
+    }
+
+    /**
+     * translator가 null이 아니면 행 뒤에 7단계 번역을 돌린다. translator가 llm과 같은 Opener 객체면(같은 모델) 구조화에 연
+     * 엔진을 닫지 않고 번역까지 이어 쓴다(D-081). 다르면 구조화 엔진을 닫은 뒤 번역 엔진을 연다(절대 규칙 5).
+     * glossaryDir은 사용자 용어집 폴더(null이면 내장만, D-079).
+     */
+    public static Project run(Path projectFile, Opener<? extends Transcriber> stt, Opener<? extends Diarizer> diar,
+            Opener<? extends LlmClient> llm, Opener<? extends LlmClient> translator, Path glossaryDir, Listener listener)
+            throws IOException, InterruptedException {
         if (RUN.isHeldByCurrentThread()) {
             throw new IllegalStateException("파이프라인 실행 중에 다시 실행할 수 없습니다");
         }
         RUN.lockInterruptibly();
         try {
-            return runStages(projectFile, stt, diar, llm, listener);
+            return runStages(projectFile, stt, diar, llm, translator, glossaryDir, listener);
         } catch (ClosedByInterruptException e) {
             InterruptedException ie = new InterruptedException("저장 중 취소");
             ie.initCause(e);
@@ -88,8 +101,8 @@ public final class Pipeline {
     }
 
     private static Project runStages(Path projectFile, Opener<? extends Transcriber> stt,
-            Opener<? extends Diarizer> diar, Opener<? extends LlmClient> llm, Listener listener)
-            throws IOException, InterruptedException {
+            Opener<? extends Diarizer> diar, Opener<? extends LlmClient> llm, Opener<? extends LlmClient> translator,
+            Path glossaryDir, Listener listener) throws IOException, InterruptedException {
         Path dir = projectFile.toAbsolutePath().getParent();
         Path audio = dir.resolve(ProjectFiles.AUDIO);
         Path sttFile = dir.resolve(ProjectFiles.STT);
@@ -134,18 +147,93 @@ public final class Pipeline {
 
         checkInterrupt();
         project = withSpeakers(project, sttResult, diarResult, newDiar);
-        if (newDiar || !rowsDone(project, projectFile)) {
-            project = llm == null ? withRows(withStage(project, ROWS, ROWS_ENGINE))
-                    : structure(project, projectFile, newStt || newDiar, diarResult, llm, dir.resolve(ProjectFiles.ROWS),
-                            listener);
+        try (LlmSession structuring = new LlmSession(llm)) {
+            if (newDiar || !rowsDone(project, projectFile)) {
+                // 옛 번역 완료 표시가 새 행을 가리키지 않게 행을 만들기 전에 지운다.
+                if (project.stages() != null && project.stages().containsKey(TRANSLATE)) {
+                    project = withoutStages(project, TRANSLATE);
+                    ProjectStore.save(project, projectFile);
+                }
+                project = llm == null ? withRows(withStage(project, ROWS, ROWS_ENGINE))
+                        : structure(project, projectFile, newStt || newDiar, diarResult, structuring,
+                                dir.resolve(ProjectFiles.ROWS), listener);
+            }
+            if (translator != null && !done(project, TRANSLATE, dir.resolve(ProjectFiles.TRANSLATION))) {
+                // 번역은 몇 분 걸린다. 여기서 멈춰도 다음 실행이 구조화를 다시 하지 않게 행을 먼저 저장한다.
+                ProjectStore.save(project, projectFile);
+                if (translator == llm) {
+                    project = translate(project, projectFile, structuring, glossaryDir, listener);
+                } else {
+                    structuring.close();
+                    try (LlmSession s = new LlmSession(translator)) {
+                        project = translate(project, projectFile, s, glossaryDir, listener);
+                    }
+                }
+            }
         }
         ProjectStore.save(project, projectFile);
         return project;
     }
 
+    /** 7단계: ja가 빈 한국어 행만 번역해 translation.json → project.json 행 ja(D-080). 용어집은 LLM을 열기 전에 읽는다. */
+    private static Project translate(Project p, Path projectFile, LlmSession llm, Path glossaryDir, Listener listener)
+            throws IOException, InterruptedException {
+        Path dir = projectFile.toAbsolutePath().getParent();
+        checkInterrupt();
+        Glossary glossary = Glossary.load(p.glossary(), glossaryDir);
+        // 새 translation.json을 쓰기 전에 옛 완료 표시를 지운다. 사이에 멈추면 옛 표시가 새 파일을 완료로 보이게 한다.
+        if (p.stages() != null && p.stages().containsKey(TRANSLATE)) {
+            p = withoutStages(p, TRANSLATE);
+            ProjectStore.save(p, projectFile);
+        }
+        listener.progress(TRANSLATE, -1);
+        String engine = EMPTY_TRANSLATE_ENGINE;
+        Translator.Result r = null;
+        // 번역할 행이 없으면 LLM을 열지 않는다(모델 다운로드·서버 기동 낭비).
+        if (p.rows().stream().anyMatch(TranslationValidator::needsTranslation)) {
+            LlmClient c = llm.get();
+            engine = c.name();
+            r = Translator.run(c, p.rows(), p.speakers(), glossary, progress(listener, TRANSLATE));
+        }
+        checkInterrupt();
+        List<StageStore.RowJa> out = r == null ? List.of()
+                : r.translations().entrySet().stream().map(e -> new StageStore.RowJa(e.getKey(), e.getValue())).toList();
+        StageStore.saveTranslation(new StageStore.TranslationResult(StageStore.CURRENT_VERSION, engine, glossary.id(), out),
+                dir.resolve(ProjectFiles.TRANSLATION));
+        Project q = withStage(p, TRANSLATE, engine);
+        return new Project(q.version(), q.source(), q.meta(), q.videoType(), q.speakers(), q.sttSegments(),
+                r == null ? q.rows() : r.rows(), q.ignoredSegIds(), q.glossary(), q.stages());
+    }
+
+    /** 단계 사이에 엔진을 이어 쓰려고 연 LLM을 잡아 둔다. 처음 get()에서 연다(D-081). */
+    private static final class LlmSession implements AutoCloseable {
+        private final Opener<? extends LlmClient> opener;
+        private LlmClient client;
+
+        LlmSession(Opener<? extends LlmClient> opener) {
+            this.opener = opener;
+        }
+
+        LlmClient get() throws IOException, InterruptedException {
+            if (client == null) {
+                client = open(opener);
+            }
+            return client;
+        }
+
+        @Override
+        public void close() throws IOException {
+            LlmClient c = client;
+            client = null;
+            if (c != null) {
+                c.close();
+            }
+        }
+    }
+
     /** 5단계: 단위 분할(D-054) → LLM 구조화 → rows.json → project.json 행·무시 목록 투영(D-073). */
     private static Project structure(Project p, Path projectFile, boolean fresh, DiarResult diar,
-            Opener<? extends LlmClient> llm, Path rowsFile, Listener listener) throws IOException, InterruptedException {
+            LlmSession llm, Path rowsFile, Listener listener) throws IOException, InterruptedException {
         checkInterrupt();
         if (fresh) {
             // 구조화는 몇 분 걸린다. 여기서 멈춰도 다음 실행이 화자 구분을 다시 하지 않게 화자표·완료 표시를 먼저 저장한다.
@@ -154,7 +242,7 @@ public final class Pipeline {
                     List.of(), p.glossary(), p.stages());
             ProjectStore.save(p, projectFile);
         }
-        Map<String, String> ids = speakerIds(diar.turns());
+        Map<String, String> ids = SpeakerMatching.speakerIds(diar.turns());
         List<Turn> turns = diar.turns().stream().map(t -> new Turn(t.startMs(), t.endMs(), ids.get(t.speaker()))).toList();
         List<StageStore.Unit> units = ClauseSplitter.split(p.sttSegments(), turns);
         listener.progress(ROWS, -1);
@@ -163,9 +251,7 @@ public final class Pipeline {
             // 발언이 없으면 LLM을 열지 않는다(모델 다운로드·서버 기동 낭비).
             rows = Structurer.empty(EMPTY_ROWS_ENGINE, p.videoType()).rows();
         } else {
-            try (LlmClient c = open(llm)) {
-                rows = Structurer.run(c, units, p.videoType(), progress(listener, ROWS)).rows();
-            }
+            rows = Structurer.run(llm.get(), units, p.videoType(), progress(listener, ROWS)).rows();
         }
         checkInterrupt();
         // 새 rows.json을 쓰기 전에 옛 완료 표시를 지워 둔다. 저장 사이에 멈추면 옛 행이 새 단계 파일을 가리킨 채 완료로 남는다(D-071).
@@ -202,7 +288,16 @@ public final class Pipeline {
     /** 다음 실행에서 이 단계를 돌려야 하는지. UI가 그 단계에 필요한 모델만 받는 데 쓴다. */
     public static boolean pending(Path projectFile, Project p, String stage) {
         Path dir = projectFile.toAbsolutePath().getParent();
-        return !done(p, stage, dir.resolve(STT.equals(stage) ? ProjectFiles.STT : ProjectFiles.DIAR));
+        // 행을 다시 만들면 번역 완료 표시도 지우므로 번역도 다시 한다(runStages와 같은 조건).
+        if (TRANSLATE.equals(stage) && rebuildsRows(projectFile, p)) {
+            return true;
+        }
+        String file = switch (stage) {
+            case STT -> ProjectFiles.STT;
+            case TRANSLATE -> ProjectFiles.TRANSLATION;
+            default -> ProjectFiles.DIAR;
+        };
+        return !done(p, stage, dir.resolve(file));
     }
 
     /** 다음 실행이 rows를 새로 만드는지(사람이 고친 행이 바뀐다). runStages의 조건과 같다. */
@@ -230,13 +325,13 @@ public final class Pipeline {
         return f -> listener.progress(stage, f);
     }
 
-    /** 단계를 다시 돌리기 전에 그 단계와 rows 완료 표시를 지워 저장한다. 지울 것이 없으면 저장하지 않는다. */
+    /** 단계를 다시 돌리기 전에 그 단계와 rows·translate 완료 표시를 지워 저장한다. 지울 것이 없으면 저장하지 않는다. */
     private static Project invalidate(Project p, Path projectFile, String stage) throws IOException {
         Map<String, Project.Stage> stages = p.stages() == null ? Map.of() : p.stages();
-        if (!stages.containsKey(stage) && !stages.containsKey(ROWS)) {
+        if (!stages.containsKey(stage) && !stages.containsKey(ROWS) && !stages.containsKey(TRANSLATE)) {
             return p;
         }
-        Project cleared = withoutStages(p, stage, ROWS);
+        Project cleared = withoutStages(p, stage, ROWS, TRANSLATE);
         ProjectStore.save(cleared, projectFile);
         return cleared;
     }
@@ -263,133 +358,8 @@ public final class Pipeline {
                 p.ignoredSegIds(), p.glossary(), Map.copyOf(stages));
     }
 
-    /**
-     * 구간마다 겹치는 시간이 가장 긴 화자를 붙인다(설계 4장 3단계, D-064).
-     * 단어 시간({@code words})이 있으면 단어 구간 합집합과 화자 턴의 겹침을 먼저 보고, 단어가 없거나 겹침이 0이면
-     * 전체 구간 {@code [startMs, endMs]}로 폴백한다. 같은 화자의 턴끼리 겹친 시간은 한 번만 센다.
-     * 겹침이 없으면 null(모르면 비움, 절대 규칙 2). 화자 라벨은 처음 나온 순서로 S1, S2 …가 된다.
-     * 화자 구분을 새로 돌렸으면(newDiar) 라벨과 사람이 같다는 보장이 없어 그 id들의 화자표 항목을 미확인으로 다시 만든다.
-     * 같은 diar.json이면 매핑도 같으므로 사람이 고친 이름을 그대로 둔다.
-     */
+    /** 구간마다 화자를 붙이고 화자표를 맞춘다(SpeakerMatching). 테스트가 직접 부른다. */
     static Project withSpeakers(Project p, SttResult stt, DiarResult diar, boolean newDiar) {
-        List<Turn> turns = new ArrayList<>(diar.turns());
-        turns.sort(Comparator.comparingLong(Turn::startMs));
-        Map<String, String> ids = speakerIds(turns);
-
-        List<SttSegment> segments = new ArrayList<>();
-        for (SttSegment s : stt.segments()) {
-            String best = bestSpeaker(s, turns, ids);
-            segments.add(s.withSpeaker(best == null ? null : ids.get(best)));
-        }
-
-        Map<String, Speaker> speakers = new LinkedHashMap<>();
-        for (Speaker s : p.speakers()) {
-            speakers.put(s.id(), s);
-        }
-        int n = 0;
-        for (String id : ids.values()) {
-            Speaker unknown = new Speaker(id, "화자 미확인 " + ++n, false);
-            if (newDiar) {
-                speakers.put(id, unknown);
-            } else {
-                speakers.putIfAbsent(id, unknown);
-            }
-        }
-        return new Project(p.version(), p.source(), p.meta(), p.videoType(), List.copyOf(speakers.values()),
-                List.copyOf(segments), p.rows(), p.ignoredSegIds(), p.glossary(), p.stages());
-    }
-
-    /** 화자 라벨 → 화자표 id. 시작 시각 순으로 처음 나온 라벨부터 S1, S2 …. */
-    private static Map<String, String> speakerIds(List<Turn> turns) {
-        List<Turn> sorted = new ArrayList<>(turns);
-        sorted.sort(Comparator.comparingLong(Turn::startMs));
-        Map<String, String> ids = new LinkedHashMap<>();
-        for (Turn t : sorted) {
-            ids.computeIfAbsent(t.speaker(), k -> "S" + (ids.size() + 1));
-        }
-        return ids;
-    }
-
-    private static String bestSpeaker(SttSegment s, List<Turn> turns, Map<String, String> ids) {
-        List<long[]> wordSpans = mergedWordSpans(s);
-        if (!wordSpans.isEmpty()) {
-            String best = bestSpeakerForSpans(wordSpans, turns, ids);
-            if (best != null) {
-                return best;
-            }
-        }
-        return bestSpeakerForSpans(List.of(new long[] { s.startMs(), s.endMs() }), turns, ids);
-    }
-
-    private static String bestSpeakerForSpans(List<long[]> spans, List<Turn> turns, Map<String, String> ids) {
-        String best = null;
-        long bestMs = 0;
-        for (String speaker : ids.keySet()) {
-            long ms = overlapSpans(spans, turns, speaker);
-            if (ms > bestMs) {
-                best = speaker;
-                bestMs = ms;
-            }
-        }
-        return best;
-    }
-
-    /** 단어 시각을 부모 STT 구간 안으로 자른 뒤 정렬·병합해 겹치지 않는 [startMs, endMs] 목록으로 만든다. */
-    private static List<long[]> mergedWordSpans(SttSegment segment) {
-        List<Project.Word> words = segment.words();
-        if (words == null || words.isEmpty()) {
-            return List.of();
-        }
-        List<long[]> raw = new ArrayList<>(words.size());
-        for (Project.Word w : words) {
-            if (w == null) {
-                continue;
-            }
-            long start = Math.max(segment.startMs(), w.startMs());
-            long end = Math.min(segment.endMs(), w.endMs());
-            if (end > start) {
-                raw.add(new long[] { start, end });
-            }
-        }
-        if (raw.isEmpty()) {
-            return List.of();
-        }
-        raw.sort(Comparator.comparingLong(a -> a[0]));
-        List<long[]> merged = new ArrayList<>(raw.size());
-        long[] cur = raw.get(0);
-        for (int i = 1; i < raw.size(); i++) {
-            long[] next = raw.get(i);
-            if (next[0] <= cur[1]) {
-                cur[1] = Math.max(cur[1], next[1]);
-            } else {
-                merged.add(cur);
-                cur = next;
-            }
-        }
-        merged.add(cur);
-        return merged;
-    }
-
-    /** turns와 spans 모두 startMs 순(비겹침 spans). 각 span 안으로 자른 그 화자 턴들의 합집합 길이 합. */
-    private static long overlapSpans(List<long[]> spans, List<Turn> turns, String speaker) {
-        long total = 0;
-        for (long[] span : spans) {
-            long covered = span[0];
-            for (Turn t : turns) {
-                if (!t.speaker().equals(speaker)) {
-                    continue;
-                }
-                if (t.startMs() >= span[1]) {
-                    break;
-                }
-                long from = Math.max(covered, t.startMs());
-                long to = Math.min(span[1], t.endMs());
-                if (to > from) {
-                    total += to - from;
-                    covered = to;
-                }
-            }
-        }
-        return total;
+        return SpeakerMatching.withSpeakers(p, stt, diar, newDiar);
     }
 }

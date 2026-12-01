@@ -12,6 +12,8 @@ import java.util.function.Predicate;
 public final class AppPaths {
     public static final String APP_DIR_NAME = "koja";
     public static final String MODELS_DIR_NAME = "models";
+    /** 사용자 용어집 폴더(D-079). */
+    public static final String GLOSSARY_DIR_NAME = "glossary";
     public static final String ENV_DATA_DIR = "KOJA_DATA_DIR";
     /** 설치 창에서 {@code <폴더>\app}을 고르면 데이터를 그 부모 {@code <폴더>}에 둔다(D-076). */
     public static final String WINDOWS_INSTALL_SUBDIR = "app";
@@ -96,7 +98,7 @@ public final class AppPaths {
                 && writable.test(parent)) {
             return parent;
         }
-        // 설치 폴더를 %LOCALAPPDATA%\koja(또는 그 models·engines)로 골랐으면 기본 폴더도 지워질 자리라 옆 폴더를 쓴다.
+        // 설치 폴더를 %LOCALAPPDATA%\koja(또는 그 models·engines·glossary)로 골랐으면 기본 폴더도 지워질 자리라 옆 폴더를 쓴다.
         if (!overlaps(fallback, installDir)) {
             return fallback;
         }
@@ -108,10 +110,11 @@ public final class AppPaths {
         return sibling;
     }
 
-    /** 데이터 폴더나 그 models·engines가 설치 폴더 안에 있으면(또는 설치 폴더가 그 안에 있으면) 제거·업그레이드 때 지워진다. */
+    /** 데이터 폴더나 그 models·engines·glossary가 설치 폴더 안에 있으면(또는 설치 폴더가 그 안에 있으면) 제거·업그레이드 때 지워진다. */
     static boolean overlaps(Path dataDir, Path installDir) {
         return dataDir.startsWith(installDir) || installDir.startsWith(dataDir.resolve(MODELS_DIR_NAME))
-                || installDir.startsWith(dataDir.resolve(EngineStore.DIR_NAME));
+                || installDir.startsWith(dataDir.resolve(EngineStore.DIR_NAME))
+                || installDir.startsWith(dataDir.resolve(GLOSSARY_DIR_NAME));
     }
 
     /** 윈도우 설치판의 설치 폴더(실행 파일 폴더). 설치판이 아니거나 윈도우가 아니면 null. */

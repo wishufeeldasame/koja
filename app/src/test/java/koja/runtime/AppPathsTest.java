@@ -102,10 +102,11 @@ class AppPathsTest {
     }
 
     @Test
-    void installDirInsideDataModelsOrEnginesOverlaps(@TempDir Path temp) {
+    void installDirInsideDataModelsEnginesOrGlossaryOverlaps(@TempDir Path temp) {
         Path data = temp.resolve("koja");
         assertTrue(AppPaths.overlaps(data, data.resolve("engines")));
         assertTrue(AppPaths.overlaps(data, data.resolve("models").resolve("앱")));
+        assertTrue(AppPaths.overlaps(data, data.resolve("glossary")));
         assertTrue(AppPaths.overlaps(data.resolve("하위"), data));
         assertFalse(AppPaths.overlaps(data, data.resolve("app")));
         assertFalse(AppPaths.overlaps(data, temp.resolve("koja-app")));

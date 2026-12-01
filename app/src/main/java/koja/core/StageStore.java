@@ -2,8 +2,10 @@ package koja.core;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import koja.core.Project.Flag;
 import koja.core.Project.KoCandidate;
 import koja.core.Project.RowKind;
@@ -11,7 +13,7 @@ import koja.core.Project.SttSegment;
 import koja.core.Project.VideoType;
 import koja.core.Project.Word;
 
-/** 단계 결과 파일(stt.json, diar.json, rows.json) 읽기·쓰기. 엔진은 자기 단계 파일만 만든다(AGENTS.md 엔진 추가 규칙). */
+/** 단계 결과 파일(stt.json, diar.json, rows.json, translation.json) 읽기·쓰기. 엔진은 자기 단계 파일만 만든다(AGENTS.md 엔진 추가 규칙). */
 public final class StageStore {
     public static final int CURRENT_VERSION = 1;
 
@@ -45,6 +47,11 @@ public final class StageStore {
 
     /** 구조화 행. 내용은 단위 id로만 가리키고 텍스트·시간은 투영할 때 단위에서 가져온다. */
     public record UnitRow(String id, RowKind kind, List<Integer> unitIds, List<Flag> flags) {}
+
+    /** translation.json(7단계, D-080). 이번 실행에서 번역한 행 id와 ja만 담는다. glossary는 쓴 용어집 id(없으면 null). */
+    public record TranslationResult(int version, String engine, String glossary, List<RowJa> rows) {}
+
+    public record RowJa(String id, String ja) {}
 
     /** 1단계 영상 분석이 추정한 화자 역할(D-053). */
     public enum SpeakerRole { INTERVIEWER_JA, INTERVIEWER_KO, INTERVIEWEE, INTERPRETER, STAFF, UNKNOWN }
@@ -82,6 +89,29 @@ public final class StageStore {
     public static void saveRows(RowsResult result, Path file) throws IOException {
         validate(result, file);
         JsonFiles.write(result, file);
+    }
+
+    public static TranslationResult loadTranslation(Path file) throws IOException {
+        TranslationResult r = JsonFiles.read(file, TranslationResult.class, true);
+        validate(r, file);
+        return r;
+    }
+
+    public static void saveTranslation(TranslationResult result, Path file) throws IOException {
+        validate(result, file);
+        JsonFiles.write(result, file);
+    }
+
+    private static void validate(TranslationResult r, Path file) throws IOException {
+        if (r == null || r.version() != CURRENT_VERSION || r.rows() == null) {
+            throw new IOException("translation.json 버전이 " + CURRENT_VERSION + "이 아니거나 rows가 없습니다: " + file);
+        }
+        Set<String> ids = new HashSet<>();
+        for (RowJa row : r.rows()) {
+            if (row == null || row.id() == null || !ids.add(row.id()) || row.ja() == null || row.ja().isBlank()) {
+                throw new IOException("translation.json 행이 잘못됐습니다(id 필수·중복 없음, ja 필수): " + file);
+            }
+        }
     }
 
     // 엔진 출력은 믿지 않는다. 구간 id·시간이 틀리면 뒤 단계(행 검증, D-045)가 엉뚱한 구간을 가리킨다.

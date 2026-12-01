@@ -6,6 +6,8 @@ PR마다 `Unreleased`에 한 줄씩 추가한다. 릴리스할 때 `Unreleased`�
 ## Unreleased
 
 ### 추가
+- 7단계 번역(D-080, D-081): `ja`가 빈 한국어 행을 8행 묶음·앞 4행 문맥·화자·용어집으로 묻고 행 id 1:1 검증·재시도·행 하나씩 대체(`koja.engine.Translator`, `TranslationPrompts`, `koja.core.TranslationValidator`), 결과 파일 `translation.json`(`StageStore.TranslationResult`). `Pipeline.run(…, llm, translator, glossaryDir, listener)`에 번역 LLM을 주면 행 뒤에 번역하고, 구조화와 같은 `Opener`면 llama-server를 이어 쓴다. `LocalEngines.llm(store, model)`, `LocalEngines.glossaryDir()`
+- 게임별 용어집(D-012, D-079): 형식·로더(`koja.core.Glossary`), 내장 `glossary/valorant.json`(공개 용어 최소판), 사용자 폴더 `<데이터 폴더>/glossary/<id>.json` 덧씌우기. 윈도우 설치 폴더가 이 폴더와 겹치면 다른 데이터 폴더를 쓴다(`AppPaths.overlaps`)
 - 5단계 구조화(D-053~D-055, D-073·D-074): `clause` 단위 분할(`koja.core.ClauseSplitter`), 1단계 영상 분석 + 24단위·3분 청크 평탄 1:1 스키마 LLM 호출·재시도·대체 청크(`koja.engine.Structurer`, `StructuringPrompts`), 결정 변환·청크 경계 재질의·`project.json` 투영(`koja.core.StructuredRows`), 절대 규칙 1·D-045 검증기(`koja.core.StructuringValidator`), 결과 파일 `rows.json`(`StageStore.RowsResult`). `Pipeline.run`에 LLM을 주면 5단계로 행을 만든다(처리 창 연결은 W3-4), `LocalEngines.llm`
 - 윈도우 엔진 온디맨드 설치(`koja.runtime.EngineStore`): whisper-server·llama-server·CUDA 런타임을 처음 전사할 때 공식 릴리스 zip에서 받아 이어 받기·SHA-256·원자적 설치로 데이터 폴더 `engines/`에 둔다. 처리 창 확인에 엔진 용량·라이선스 표시(D-077, D-078)
 - 환경 변수 `KOJA_DATA_DIR`로 데이터 폴더(모델·엔진) 바꾸기(D-076)
