@@ -72,28 +72,38 @@ final class RowSplitMerge {
         List<Integer> secondSegIds = row.segIds().subList(segSplitIndex, row.segIds().size());
         List<SttSegment> firstSegs = ReviewEdits.lookupSegments(project, firstSegIds);
         List<SttSegment> secondSegs = ReviewEdits.lookupSegments(project, secondSegIds);
+        List<Unit> unitLeft = unitsForSegmentSubset(row, firstSegIds, rowsResult);
+        List<Unit> unitRight = unitsForSegmentSubset(row, secondSegIds, rowsResult);
         if (row.kind() == RowKind.QUESTION_JA) {
-            String segFirstJa = ReviewEdits.joinSegmentText(project, firstSegIds);
-            String segSecondJa = ReviewEdits.joinSegmentText(project, secondSegIds);
-            String fullSegJa = joinOptionalText(segFirstJa, segSecondJa);
-            if (!ReviewEdits.isBlank(fullSegJa) && compactEquals(fullSegJa, row.ja())) {
-                return new SplitPlan(segSplitIndex, null, null, segFirstJa, segSecondJa, null, false);
+            String leftJa = !unitLeft.isEmpty() || !unitRight.isEmpty()
+                    ? joinUnitText(unitLeft)
+                    : ReviewEdits.joinSegmentText(project, firstSegIds);
+            String rightJa = !unitLeft.isEmpty() || !unitRight.isEmpty()
+                    ? joinUnitText(unitRight)
+                    : ReviewEdits.joinSegmentText(project, secondSegIds);
+            String fullJa = joinOptionalText(leftJa, rightJa);
+            if (!ReviewEdits.isBlank(fullJa) && compactEquals(fullJa, row.ja())) {
+                return new SplitPlan(segSplitIndex, null, null, leftJa, rightJa, null, false);
             }
-            double ratio = splitRatio(segFirstJa, segSecondJa, segSplitIndex, row.segIds().size());
+            double ratio = splitRatio(leftJa, rightJa, segSplitIndex, row.segIds().size());
             String[] parts = splitTextNear(row.ja(), ratio);
             return new SplitPlan(segSplitIndex, null, null, parts[0], parts[1], null, true);
         }
-        String segFirstKo = ReviewEdits.joinSegmentKo(firstSegs);
-        String segSecondKo = ReviewEdits.joinSegmentKo(secondSegs);
-        String fullSegKo = joinOptionalText(segFirstKo, segSecondKo);
-        boolean exactMatch = !ReviewEdits.isBlank(fullSegKo) && compactEquals(fullSegKo, row.ko());
+        String leftKo = !unitLeft.isEmpty() || !unitRight.isEmpty()
+                ? ReviewEdits.joinUnitKo(unitLeft)
+                : ReviewEdits.joinSegmentKo(firstSegs);
+        String rightKo = !unitLeft.isEmpty() || !unitRight.isEmpty()
+                ? ReviewEdits.joinUnitKo(unitRight)
+                : ReviewEdits.joinSegmentKo(secondSegs);
+        String fullKo = joinOptionalText(leftKo, rightKo);
+        boolean exactMatch = !ReviewEdits.isBlank(fullKo) && compactEquals(fullKo, row.ko());
         String firstKo;
         String secondKo;
         if (exactMatch) {
-            firstKo = segFirstKo;
-            secondKo = segSecondKo;
+            firstKo = leftKo;
+            secondKo = rightKo;
         } else {
-            double ratio = splitRatio(segFirstKo, segSecondKo, segSplitIndex, row.segIds().size());
+            double ratio = splitRatio(leftKo, rightKo, segSplitIndex, row.segIds().size());
             String[] parts = splitTextNear(row.ko(), ratio);
             firstKo = parts[0];
             secondKo = parts[1];
@@ -240,10 +250,47 @@ final class RowSplitMerge {
         if (row.segIds().size() == 1) {
             SttSegment seg = ReviewEdits.segmentMap(project).get(row.segIds().getFirst());
             if (seg != null) {
-                return wordStartAfterPrefix(seg, firstKo, row.startMs());
+                return wordStartAfterPrefix(seg, row, firstKo, secondKo, rowsResult);
             }
         }
         return row.startMs();
+    }
+
+    private static List<Unit> unitsForSegmentSubset(Row row, List<Integer> segSubset, RowsResult rowsResult) {
+        if (rowsResult == null || segSubset.isEmpty()) {
+            return List.of();
+        }
+        Set<Integer> allowedSegs = new HashSet<>(segSubset);
+        List<Unit> matched = ReviewEdits.findMatchingUnits(row, rowsResult);
+        if (!matched.isEmpty()) {
+            return matched.stream().filter(u -> allowedSegs.contains(u.segId())).toList();
+        }
+        Set<Integer> ignoredUnits = new HashSet<>(rowsResult.ignoredUnitIds());
+        Set<Integer> restoredUnits = ReviewEdits.restoredUnitIdsInRowId(row.id());
+        List<Unit> result = new ArrayList<>();
+        for (Unit u : rowsResult.units()) {
+            if (allowedSegs.contains(u.segId()) && (!ignoredUnits.contains(u.id()) || restoredUnits.contains(u.id()))) {
+                result.add(u);
+            }
+        }
+        return result;
+    }
+
+    private static String joinUnitText(List<Unit> units) {
+        StringBuilder sb = new StringBuilder();
+        for (Unit u : units) {
+            if (u.text() == null) {
+                continue;
+            }
+            String trimmed = u.text().trim();
+            if (!trimmed.isEmpty()) {
+                if (!sb.isEmpty()) {
+                    sb.append(' ');
+                }
+                sb.append(trimmed);
+            }
+        }
+        return sb.toString();
     }
 
     /**
@@ -310,13 +357,15 @@ final class RowSplitMerge {
 
     /**
      * 단일 구간에서 현재 행 시작 시각(rowStartMs)에 해당하는 단어부터 앞쪽 텍스트 글자 수를 세어 뒤쪽 첫 단어 시각을 찾는다.
-     * 구조화·이전 분리로 구간 중간부터 시작하는 행도 정확한 단어 경계를 잡는다(D-040).
+     * rows.json의 비무시 절 단어만 후보로 쓰고, 뒤쪽 텍스트(secondKo)와 일치하는 첫 단어를 우선 찾아 숨긴 절 시각을 건너뛴다(D-040).
      */
-    private static Long wordStartAfterPrefix(SttSegment seg, String firstKo, Long rowStartMs) {
+    private static Long wordStartAfterPrefix(
+            SttSegment seg, Row row, String firstKo, String secondKo, RowsResult rowsResult) {
+        Long rowStartMs = row.startMs();
         if (ReviewEdits.isBlank(firstKo)) {
             return rowStartMs;
         }
-        List<Word> words = ReviewEdits.koWords(seg);
+        List<Word> words = eligibleSecondWords(seg, row, rowsResult);
         if (words.size() < 2) {
             return rowStartMs;
         }
@@ -341,7 +390,9 @@ final class RowSplitMerge {
         for (int i = startIdx; i < words.size() - 1; i++) {
             seen += compactLength(words.get(i).text());
             if (seen >= targetLen) {
-                long candidate = words.get(i + 1).startMs();
+                int afterIdx = i + 1;
+                Long matchedSecond = wordStartMatchingPrefix(words.subList(afterIdx, words.size()), secondKo);
+                long candidate = matchedSecond != null ? matchedSecond : words.get(afterIdx).startMs();
                 long floor = rowStartMs == null ? seg.startMs() : Math.max(seg.startMs(), rowStartMs);
                 return Math.min(seg.endMs(), Math.max(floor, candidate));
             }

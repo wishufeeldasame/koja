@@ -3,6 +3,7 @@ package koja.ui;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -75,20 +76,28 @@ final class PipelineDialog {
             alert(owner, Alert.AlertType.ERROR, "처리할 수 없습니다", "가져오기로 만든 프로젝트가 아닙니다. 파일 → 가져오기로 영상을 가져오세요.");
             return;
         }
-        // rows.json이 손상됐는데 파일이 남아 있으면 Pipeline.rebuildsRows가 완료로 오인한다.
-        // 실제 삭제는 pipeline.lock 안에서 다시 확인한 뒤 실행한다(다른 창이 정상 파일로 바꿨거나 다운로드를 취소할 수 있음, D-072).
-        String corruptRowsError = unreadableRowsError(projectFile, project);
-        boolean replaceCorruptRows = false;
-        if (corruptRowsError != null) {
-            String message = "rows.json이 손상되어 읽을 수 없습니다(" + corruptRowsError + ").\n"
+        // rows.json이 손상되었거나 project.json과 불일치하면 확인 후 잠금 안에서 교체한다(접근 오류는 삭제하지 않고 중단).
+        RowsFileCheck rowsCheck = inspectRowsFile(projectFile, project);
+        boolean replaceInvalidRows = false;
+        if (rowsCheck.state() == RowsFileState.ACCESS_ERROR) {
+            alert(owner, Alert.AlertType.ERROR, "처리할 수 없습니다",
+                    "rows.json 파일에 접근할 수 없습니다(" + rowsCheck.detail()
+                            + ").\n파일을 지우지 말고 권한이나 잠금 상태를 해결한 뒤 다시 실행하세요.");
+            return;
+        } else if (rowsCheck.state() == RowsFileState.CORRUPT || rowsCheck.state() == RowsFileState.MISMATCH) {
+            String title = rowsCheck.state() == RowsFileState.CORRUPT ? "손상된 rows.json 복구" : "일치하지 않는 rows.json 교체";
+            String reason = rowsCheck.state() == RowsFileState.CORRUPT
+                    ? "rows.json이 손상되어 읽을 수 없습니다(" + rowsCheck.detail() + ")."
+                    : "현재 폴더의 rows.json이 이 project.json의 구조화 결과와 일치하지 않습니다.";
+            String message = reason + "\n"
                     + (hasSavedReviewState(project)
                             ? "저장된 검수 내용(행 " + project.rows().size() + "개, 숨긴 구간 " + project.ignoredSegIds().size()
-                                    + "개)을 구조화 결과로 새로 만들고 손상된 rows.json을 다시 생성할까요?"
-                            : "손상된 rows.json을 지우고 5단계 구조화를 다시 실행할까요?");
-            if (!confirm(owner, "손상된 rows.json 복구", message)) {
+                                    + "개)을 구조화 결과로 새로 만들고 rows.json을 다시 생성할까요?"
+                            : "기존 rows.json을 교체하고 5단계 구조화를 다시 실행할까요?");
+            if (!confirm(owner, title, message)) {
                 return;
             }
-            replaceCorruptRows = true;
+            replaceInvalidRows = true;
             rebuildsRows = true;
         } else if (hasSavedReviewState(project) && rebuildsRows && !confirm(owner, "행 다시 만들기",
                 "저장된 검수 내용(행 " + project.rows().size() + "개, 숨긴 구간 " + project.ignoredSegIds().size()
@@ -109,7 +118,7 @@ final class PipelineDialog {
         // 모델·엔진 다운로드 필요 여부와 구조화 단계 실행 여부를 분리한다(발언이 0개여도 빈 rows.json을 저장, D-074).
         boolean needLlmDownload = needsLlm(rebuildsRows, stt, projectFile, project);
         boolean runStructuring = rebuildsRows;
-        boolean deleteCorruptRowsInLock = replaceCorruptRows;
+        boolean deleteInvalidRowsInLock = replaceInvalidRows;
 
         Path modelsDir;
         Path enginesDir;
@@ -171,8 +180,8 @@ final class PipelineDialog {
                     store.ensureDownloaded(spec, (done, unused) -> updateProgress(offset + done, total), token);
                     before += spec.expectedSize();
                 }
-                if (deleteCorruptRowsInLock) {
-                    deleteCorruptRowsIfStillUnreadable(projectFile);
+                if (deleteInvalidRowsInLock) {
+                    deleteInvalidRowsIfStillNeeded(projectFile);
                 }
                 Pipeline.Opener<LlmClient> llmOpener = runStructuring ? openLlm(store, llmModel) : null;
                 return Pipeline.run(projectFile, LocalEngines.transcriber(store), LocalEngines.diarizer(store),
@@ -241,28 +250,45 @@ final class PipelineDialog {
         return !project.rows().isEmpty() || !project.ignoredSegIds().isEmpty();
     }
 
-    /** 완료 표시가 있는 구조화 rows.json이 디스크에 있지만 읽을 수 없으면 오류 문구를 돌려준다. */
-    static String unreadableRowsError(Path projectFile, Project project) {
+    enum RowsFileState { OK, CORRUPT, MISMATCH, ACCESS_ERROR }
+
+    record RowsFileCheck(RowsFileState state, String detail) {}
+
+    /**
+     * 완료 표시가 있는 구조화 rows.json의 상태를 판별한다.
+     * 파일 접근 오류(권한·잠금)는 손상과 구분해 파일을 삭제하지 않고 오류로 알린다.
+     */
+    static RowsFileCheck inspectRowsFile(Path projectFile, Project project) {
         Project.Stage stage = project.stages() == null ? null : project.stages().get(Pipeline.ROWS);
         if (stage == null || !stage.done() || "segment-1to1".equals(stage.engine())) {
-            return null;
+            return new RowsFileCheck(RowsFileState.OK, null);
         }
         Path rowsFile = projectFile.toAbsolutePath().resolveSibling(ProjectFiles.ROWS);
         if (!Files.isRegularFile(rowsFile)) {
-            return null;
+            return new RowsFileCheck(RowsFileState.OK, null);
         }
+        StageStore.RowsResult loaded;
         try {
-            StageStore.loadRows(rowsFile);
-            return null;
+            loaded = StageStore.loadRows(rowsFile);
+        } catch (FileSystemException e) {
+            return new RowsFileCheck(RowsFileState.ACCESS_ERROR, e.getMessage() == null ? e.toString() : e.getMessage());
         } catch (IOException e) {
-            return e.getMessage() == null ? e.toString() : e.getMessage();
+            return new RowsFileCheck(RowsFileState.CORRUPT, e.getMessage() == null ? e.toString() : e.getMessage());
         }
+        if (!ReviewEdits.isConsistentWithProject(project, stage.engine(), loaded)) {
+            return new RowsFileCheck(RowsFileState.MISMATCH, "엔진 또는 구간 불일치");
+        }
+        return new RowsFileCheck(RowsFileState.OK, null);
     }
 
-    /** 잠금 안에서 디스크의 project.json과 rows.json을 다시 읽어 여전히 손상된 경우에만 삭제한다(D-072). */
-    static boolean deleteCorruptRowsIfStillUnreadable(Path projectFile) throws IOException {
+    /** 잠금 안에서 디스크의 project.json과 rows.json을 다시 읽어 여전히 손상·불일치일 때만 삭제한다(D-072). */
+    static boolean deleteInvalidRowsIfStillNeeded(Path projectFile) throws IOException {
         Project current = ProjectStore.load(projectFile);
-        if (unreadableRowsError(projectFile, current) == null) {
+        RowsFileCheck check = inspectRowsFile(projectFile, current);
+        if (check.state() == RowsFileState.ACCESS_ERROR) {
+            throw new IOException("rows.json 파일에 접근할 수 없습니다: " + check.detail());
+        }
+        if (check.state() != RowsFileState.CORRUPT && check.state() != RowsFileState.MISMATCH) {
             return false;
         }
         return Files.deleteIfExists(projectFile.toAbsolutePath().resolveSibling(ProjectFiles.ROWS));

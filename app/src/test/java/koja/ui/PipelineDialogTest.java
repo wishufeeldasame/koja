@@ -120,7 +120,7 @@ class PipelineDialogTest {
     }
 
     @Test
-    void detectsCorruptedRowsJsonForRecovery() throws IOException {
+    void detectsCorruptedAndMismatchedRowsJsonForRecovery() throws IOException {
         Path projectFile = tmp.resolve(ProjectFiles.PROJECT);
         Path rowsFile = tmp.resolve(ProjectFiles.ROWS);
         Project structured = new Project(
@@ -130,18 +130,24 @@ class PipelineDialogTest {
                 null, List.of(), List.of(), List.of(), List.of(), null,
                 Map.of(Pipeline.ROWS, new Project.Stage("llama-server/gemma-4-e4b", true)));
 
-        assertNull(PipelineDialog.unreadableRowsError(projectFile, structured));
+        assertEquals(PipelineDialog.RowsFileState.OK, PipelineDialog.inspectRowsFile(projectFile, structured).state());
         ProjectStore.save(structured, projectFile);
 
         Files.writeString(rowsFile, "{corrupt", StandardCharsets.UTF_8);
-        assertNotNull(PipelineDialog.unreadableRowsError(projectFile, structured));
-        assertTrue(PipelineDialog.deleteCorruptRowsIfStillUnreadable(projectFile));
+        assertEquals(PipelineDialog.RowsFileState.CORRUPT, PipelineDialog.inspectRowsFile(projectFile, structured).state());
+        assertTrue(PipelineDialog.deleteInvalidRowsIfStillNeeded(projectFile));
         assertFalse(Files.exists(rowsFile));
 
-        // 다른 창이 정상 rows.json으로 바꾼 뒤에는 잠금 안 재확인에서 삭제하지 않는다.
+        // 다른 엔진의 정상 rows.json은 불일치(MISMATCH)로 감지하고 확인 후 교체할 수 있다.
+        StageStore.saveRows(new RowsResult(StageStore.CURRENT_VERSION, "llama-server/gemma-4-26b-a4b",
+                Project.VideoType.FREE, Map.of(), List.of(), List.of(), List.of()), rowsFile);
+        assertEquals(PipelineDialog.RowsFileState.MISMATCH, PipelineDialog.inspectRowsFile(projectFile, structured).state());
+
+        // 다른 창이 일치하는 정상 rows.json으로 바꾼 뒤에는 잠금 안 재확인에서 삭제하지 않는다.
         StageStore.saveRows(new RowsResult(StageStore.CURRENT_VERSION, "llama-server/gemma-4-e4b",
                 Project.VideoType.FREE, Map.of(), List.of(), List.of(), List.of()), rowsFile);
-        assertFalse(PipelineDialog.deleteCorruptRowsIfStillUnreadable(projectFile));
+        assertEquals(PipelineDialog.RowsFileState.OK, PipelineDialog.inspectRowsFile(projectFile, structured).state());
+        assertFalse(PipelineDialog.deleteInvalidRowsIfStillNeeded(projectFile));
         assertTrue(Files.exists(rowsFile));
     }
 

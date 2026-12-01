@@ -156,10 +156,10 @@ final class SpeakerDialog {
                 return;
             }
             int nextNum = 1;
-            while (containsId(entries, "S" + nextNum)) {
+            while (containsId(entries, "M" + nextNum)) {
                 nextNum++;
             }
-            SpeakerEntry created = new SpeakerEntry("S" + nextNum, trimmed, newConfirmed.isSelected(), 0, true);
+            SpeakerEntry created = new SpeakerEntry("M" + nextNum, trimmed, newConfirmed.isSelected(), 0, true);
             created.confirmed.addListener((obs, oldVal, newVal) -> refreshSummary.run());
             entries.add(created);
             newNameField.clear();

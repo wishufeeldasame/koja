@@ -201,9 +201,26 @@ class ReviewEditsTest {
 
         Project restored = ReviewEdits.restoreIgnoredUnit(project, 1, rowsResult);
         assertEquals(2, restored.rows().size());
-        // 1_000ms 절은 2_500ms 질문 행 앞에 삽입되어야 한다.
         assertEquals("ru1", restored.rows().get(0).id());
         assertEquals("q1", restored.rows().get(1).id());
+
+        // 되살린 뒤쪽 절을 QUESTION_JA로 바꾼 뒤 앞쪽 절을 되살려도 ru<N> 절 시각으로 올바른 위치에 정렬된다.
+        RowsResult twoIgnored = new RowsResult(
+                StageStore.CURRENT_VERSION,
+                "llama-server/gemma-4-e4b",
+                VideoType.INTERVIEW_JA,
+                Map.of("S1", SpeakerRole.INTERVIEWER_JA, "S2", SpeakerRole.STAFF),
+                List.of(uBefore, uQuestion),
+                List.of(),
+                List.of(1, 2));
+        Project emptyRowsProject = new Project(
+                project.version(), project.source(), project.meta(), project.videoType(), project.speakers(),
+                project.sttSegments(), List.of(), List.of(), project.glossary(), project.stages());
+        Project withLaterRestored = ReviewEdits.restoreIgnoredUnit(emptyRowsProject, 2, twoIgnored);
+        Project laterAsQja = ReviewEdits.setRowKind(withLaterRestored, 0, RowKind.QUESTION_JA, twoIgnored, true);
+        Project withEarlierRestored = ReviewEdits.restoreIgnoredUnit(laterAsQja, 1, twoIgnored);
+        assertEquals("ru1", withEarlierRestored.rows().get(0).id());
+        assertEquals("ru2", withEarlierRestored.rows().get(1).id());
     }
 
     @Test
@@ -286,14 +303,14 @@ class ReviewEditsTest {
     }
 
     @Test
-    void addsNewSpeakerWithNextUnusedIdAndAssignsRowSpeaker() {
+    void addsNewSpeakerWithManualPrefixAvoidingDiarizerCollision() {
         Project base = sampleProject();
         Project added = ReviewEdits.addSpeaker(base, "인터뷰어", true);
         assertEquals(3, added.speakers().size());
-        assertEquals("S3", added.speakers().get(2).id());
+        assertEquals("M1", added.speakers().get(2).id());
 
-        Project reassigned = ReviewEdits.setRowSpeaker(added, 2, "S3");
-        assertEquals("S3", reassigned.rows().get(2).speakerId());
+        Project reassigned = ReviewEdits.setRowSpeaker(added, 2, "M1");
+        assertEquals("M1", reassigned.rows().get(2).speakerId());
         assertEquals(List.of(Flag.TEXT_UNSURE), reassigned.rows().get(2).flags());
 
         Project unassigned = ReviewEdits.setRowSpeaker(reassigned, 2, null);
@@ -453,6 +470,49 @@ class ReviewEditsTest {
         assertEquals(1_000L, split.rows().get(0).startMs());
         // 무시된 앞 절(5_000ms "네")이 아니라 포함된 뒤 절(7_200ms "네") 시각을 골라야 한다.
         assertEquals(7_200L, split.rows().get(1).startMs());
+
+        // 구간 경계 분리 초안도 부모 전체 대신 rows.json의 비무시 절을 segId별로 나눠야 한다.
+        SplitPlan plan = RowSplitMerge.splitPlanAtSegment(project, 0, 1, rowsResult);
+        assertFalse(plan.textPreservedFromRow());
+        assertEquals("앞 답변", plan.firstKo());
+        assertEquals("네 알겠습니다", plan.secondKo());
+        assertEquals(7_200L, plan.secondStartMs());
+    }
+
+    @Test
+    void splitsSingleSegmentSkippingHiddenMiddleClauseWordTimestamp() {
+        SttSegment seg = new SttSegment(1, 1_000, 4_000, "앞말 숨김말 뒷말", "ko", "S1",
+                List.of(
+                        new Word(1_000, 1_800, "앞말"),
+                        new Word(2_400, 2_700, "숨김말"),
+                        new Word(2_800, 3_900, "뒷말")),
+                null);
+        Unit u1 = new Unit(1, 1, 1_000, 1_900, "ko", "S1", "앞말", List.of(new Word(1_000, 1_800, "앞말")), null);
+        Unit u2Ignored = new Unit(2, 1, 2_400, 2_700, "ko", "S2", "숨김말", List.of(new Word(2_400, 2_700, "숨김말")), null);
+        Unit u3 = new Unit(3, 1, 2_800, 4_000, "ko", "S1", "뒷말", List.of(new Word(2_800, 3_900, "뒷말")), null);
+        RowsResult rowsResult = new RowsResult(
+                StageStore.CURRENT_VERSION,
+                "llama-server/gemma-4-e4b",
+                VideoType.FREE,
+                Map.of("S1", SpeakerRole.INTERVIEWEE, "S2", SpeakerRole.STAFF),
+                List.of(u1, u2Ignored, u3),
+                List.of(new UnitRow("r1", RowKind.LINE, List.of(1, 3), List.of())),
+                List.of(2));
+        Project project = new Project(
+                Project.CURRENT_VERSION,
+                new Project.Source("a.mp4", 5_000),
+                new Project.Meta("t", "", List.of()),
+                VideoType.FREE,
+                List.of(new Speaker("S1", "선수A", true)),
+                List.of(seg),
+                List.of(new Row("r1", RowKind.LINE, 1_000L, "S1", "앞말 뒷말", null, List.of(1), List.of())),
+                List.of(), "valorant",
+                Map.of(Pipeline.ROWS, new Project.Stage("llama-server/gemma-4-e4b", true)));
+
+        Project split = RowSplitMerge.splitRow(project, 0, 0, "앞말", "뒷말", null, null, rowsResult);
+        assertEquals(1_000L, split.rows().get(0).startMs());
+        // 숨긴 중간 절(2_400ms)을 건너뛰고 실제 뒤 발언(2_800ms)을 골라야 한다.
+        assertEquals(2_800L, split.rows().get(1).startMs());
     }
 
     @Test

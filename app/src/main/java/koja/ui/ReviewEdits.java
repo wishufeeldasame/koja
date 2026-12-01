@@ -139,7 +139,7 @@ final class ReviewEdits {
         return new RowsLoadResult(loaded, null);
     }
 
-    private static boolean isConsistentWithProject(Project project, String stageEngine, RowsResult rowsResult) {
+    static boolean isConsistentWithProject(Project project, String stageEngine, RowsResult rowsResult) {
         if (!Objects.equals(stageEngine, rowsResult.engine())) {
             return false;
         }
@@ -341,7 +341,7 @@ final class ReviewEdits {
         return copy(project, project.videoType(), List.copyOf(speakers), rows, project.ignoredSegIds());
     }
 
-    /** 화자표에 새 화자를 추가한다. ID는 기존 화자와 겹치지 않는 S1, S2… 순서로 부여한다. */
+    /** 화자표에 새 화자를 추가한다. 자동 화자 구분(S1…)과 겹치지 않도록 수동 접두사 M1, M2…를 부여한다. */
     static Project addSpeaker(Project project, String name, boolean confirmed) {
         Objects.requireNonNull(project, "project");
         String trimmed = name == null ? "" : name.trim();
@@ -350,11 +350,11 @@ final class ReviewEdits {
         }
         Set<String> usedIds = project.speakers().stream().map(Speaker::id).collect(Collectors.toSet());
         int n = 1;
-        while (usedIds.contains("S" + n)) {
+        while (usedIds.contains("M" + n)) {
             n++;
         }
         List<Speaker> speakers = new ArrayList<>(project.speakers());
-        speakers.add(new Speaker("S" + n, trimmed, confirmed));
+        speakers.add(new Speaker("M" + n, trimmed, confirmed));
         return copy(project, project.videoType(), List.copyOf(speakers), project.rows(), project.ignoredSegIds());
     }
 
@@ -748,7 +748,7 @@ final class ReviewEdits {
         return stage != null && !"segment-1to1".equals(stage.engine());
     }
 
-    private static List<Unit> findMatchingUnits(Row row, RowsResult rowsResult) {
+    static List<Unit> findMatchingUnits(Row row, RowsResult rowsResult) {
         if (rowsResult == null) {
             return List.of();
         }
@@ -826,7 +826,7 @@ final class ReviewEdits {
                 .collect(Collectors.joining(" "));
     }
 
-    private static String unitKoText(Unit u) {
+    static String unitKoText(Unit u) {
         return KOREAN.equals(u.lang()) ? (u.text() == null ? "" : u.text()) : u.ko() == null ? "" : u.ko().text();
     }
 
@@ -844,7 +844,7 @@ final class ReviewEdits {
         return unitStartMs(units.getFirst());
     }
 
-    private static String joinUnitKo(List<Unit> units) {
+    static String joinUnitKo(List<Unit> units) {
         return units.stream()
                 .map(ReviewEdits::unitKoText)
                 .map(String::trim)
@@ -953,6 +953,14 @@ final class ReviewEdits {
         }
         if (rowsResult != null) {
             Map<Integer, Unit> units = unitMap(rowsResult);
+            Integer restoredUnitId = pureRestoredUnitId(row.id());
+            if (restoredUnitId != null) {
+                Unit restored = units.get(restoredUnitId);
+                if (restored != null) {
+                    List<Word> words = restored.words();
+                    return words == null || words.isEmpty() ? restored.startMs() : words.getFirst().startMs();
+                }
+            }
             for (UnitRow ur : rowsResult.rows()) {
                 if (Objects.equals(ur.id(), row.id()) && !ur.unitIds().isEmpty()) {
                     Unit first = units.get(ur.unitIds().getFirst());
