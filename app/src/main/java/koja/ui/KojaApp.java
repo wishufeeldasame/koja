@@ -13,6 +13,7 @@ import javafx.scene.control.ButtonType;
 import javafx.scene.control.Menu;
 import javafx.scene.control.MenuBar;
 import javafx.scene.control.MenuItem;
+import javafx.scene.control.SeparatorMenuItem;
 import javafx.scene.input.KeyCombination;
 import javafx.scene.layout.BorderPane;
 import javafx.stage.DirectoryChooser;
@@ -21,6 +22,7 @@ import javafx.stage.Stage;
 import koja.core.Project;
 import koja.core.ProjectFiles;
 import koja.core.ProjectStore;
+import koja.runtime.AppSettings;
 
 public final class KojaApp extends Application {
     private final ReviewView review = new ReviewView();
@@ -40,10 +42,15 @@ public final class KojaApp extends Application {
         MenuItem save = new MenuItem("저장");
         save.setAccelerator(KeyCombination.keyCombination("Shortcut+S"));
         save.setOnAction(e -> save());
-        MenuItem process = new MenuItem("전사·화자 구분 실행");
+        MenuItem settings = new MenuItem("설정…");
+        settings.setAccelerator(KeyCombination.keyCombination("Shortcut+,"));
+        settings.setOnAction(e -> SettingsDialog.show(stage));
+        MenuItem process = new MenuItem("전사·화자 구분·구조화 실행");
         process.setAccelerator(KeyCombination.keyCombination("Shortcut+R"));
         process.setOnAction(e -> processOpen());
-        MenuBar menus = new MenuBar(new Menu("파일", null, importItem, open, dummy, save), new Menu("처리", null, process));
+        MenuBar menus = new MenuBar(
+                new Menu("파일", null, importItem, open, dummy, save, new SeparatorMenuItem(), settings),
+                new Menu("처리", null, process));
 
         stage.setTitle("koja");
         stage.setScene(new Scene(new BorderPane(review, menus, null, null, null), 1280, 720));
@@ -112,21 +119,24 @@ public final class KojaApp extends Application {
         Path dir = chosenDir.toPath();
         Path file = dir.resolve(ProjectFiles.PROJECT);
         // 다른 영상의 프로젝트나 프록시를 덮어쓰지 않는다.
-        // 가져오기 뒤 처리가 stt.json·diar.json을 쓰므로 그것도 본다.
+        // 가져오기 뒤 처리가 stt.json·diar.json·rows.json을 쓰므로 그것도 본다.
         if (Files.exists(file) || Files.exists(dir.resolve(ProjectFiles.PROXY))
                 || Files.exists(dir.resolve(ProjectFiles.AUDIO)) || Files.exists(dir.resolve(ProjectFiles.STT))
-                || Files.exists(dir.resolve(ProjectFiles.DIAR))) {
+                || Files.exists(dir.resolve(ProjectFiles.DIAR)) || Files.exists(dir.resolve(ProjectFiles.ROWS))) {
             error("가져올 수 없습니다", new IOException("project.json, " + ProjectFiles.PROXY + ", " + ProjectFiles.AUDIO + ", "
-                    + ProjectFiles.STT + ", " + ProjectFiles.DIAR + " 중 하나가 이미 있는 폴더입니다. 빈 폴더를 고르세요."));
+                    + ProjectFiles.STT + ", " + ProjectFiles.DIAR + ", " + ProjectFiles.ROWS
+                    + " 중 하나가 이미 있는 폴더입니다. 빈 폴더를 고르세요."));
             return;
         }
         Path source = video.toPath().toAbsolutePath();
         ImportDialog.run(stage, source, dir, result -> {
             String name = source.getFileName().toString();
+            String defaultGlossary = AppSettings.loadSafely().settings().glossary();
+            String glossary = defaultGlossary.isEmpty() ? null : defaultGlossary;
             Project project = new Project(Project.CURRENT_VERSION,
                     new Project.Source(source.toString(), result.durationMs()),
                     new Project.Meta(name.contains(".") ? name.substring(0, name.lastIndexOf('.')) : name, "", List.of()),
-                    null, List.of(), List.of(), List.of(), List.of(), null,
+                    null, List.of(), List.of(), List.of(), List.of(), glossary,
                     Map.of("import", new Project.Stage("ffmpeg", true)));
             try {
                 ProjectStore.save(project, file);
