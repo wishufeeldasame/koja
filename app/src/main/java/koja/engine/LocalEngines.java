@@ -77,6 +77,6 @@ public final class LocalEngines {
 
     /** 사용자 용어집 폴더 {@code <데이터 폴더>/glossary}(D-079). */
     public static Path glossaryDir() {
-        return AppPaths.dataDir().resolve("glossary");
+        return AppPaths.dataDir().resolve(AppPaths.GLOSSARY_DIR_NAME);
     }
 }
