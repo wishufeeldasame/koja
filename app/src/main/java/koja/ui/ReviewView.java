@@ -324,7 +324,7 @@ final class ReviewView extends SplitPane {
             return;
         }
         commitActiveEdit();
-        RowSplitDialog.show(getScene().getWindow(), project, idx)
+        RowSplitDialog.show(getScene().getWindow(), project, idx, rowsResult)
                 .ifPresent(updated -> applyEdit(updated, idx));
     }
 

@@ -75,8 +75,10 @@ final class PipelineDialog {
             alert(owner, Alert.AlertType.ERROR, "처리할 수 없습니다", "가져오기로 만든 프로젝트가 아닙니다. 파일 → 가져오기로 영상을 가져오세요.");
             return;
         }
-        // rows.json이 손상됐는데 파일이 남아 있으면 Pipeline.rebuildsRows가 완료로 오인한다. 확인 후 지워 재구조화할 수 있게 한다.
+        // rows.json이 손상됐는데 파일이 남아 있으면 Pipeline.rebuildsRows가 완료로 오인한다.
+        // 실제 삭제는 pipeline.lock 안에서 다시 확인한 뒤 실행한다(다른 창이 정상 파일로 바꿨거나 다운로드를 취소할 수 있음, D-072).
         String corruptRowsError = unreadableRowsError(projectFile, project);
+        boolean replaceCorruptRows = false;
         if (corruptRowsError != null) {
             String message = "rows.json이 손상되어 읽을 수 없습니다(" + corruptRowsError + ").\n"
                     + (hasSavedReviewState(project)
@@ -86,13 +88,8 @@ final class PipelineDialog {
             if (!confirm(owner, "손상된 rows.json 복구", message)) {
                 return;
             }
-            try {
-                Files.deleteIfExists(projectFile.toAbsolutePath().resolveSibling(ProjectFiles.ROWS));
-                rebuildsRows = Pipeline.rebuildsRows(projectFile, project);
-            } catch (IOException e) {
-                alert(owner, Alert.AlertType.ERROR, "처리할 수 없습니다", e.getMessage());
-                return;
-            }
+            replaceCorruptRows = true;
+            rebuildsRows = true;
         } else if (hasSavedReviewState(project) && rebuildsRows && !confirm(owner, "행 다시 만들기",
                 "저장된 검수 내용(행 " + project.rows().size() + "개, 숨긴 구간 " + project.ignoredSegIds().size()
                         + "개)을 구조화 결과로 새로 만듭니다. 계속할까요?")) {
@@ -109,8 +106,10 @@ final class PipelineDialog {
             alert(owner, Alert.AlertType.WARNING, "설정 기본값 사용", settingsResult.warning());
         }
         LlamaModel llmModel = SettingsDialog.resolveModel(settingsResult.settings());
-        // STT 완료 후 화자 구분 중 취소하면 project.sttSegments는 아직 비어 있으므로 stt.json까지 확인한다(D-074·D-082).
-        boolean needLlm = needsLlm(rebuildsRows, stt, projectFile, project);
+        // 모델·엔진 다운로드 필요 여부와 구조화 단계 실행 여부를 분리한다(발언이 0개여도 빈 rows.json을 저장, D-074).
+        boolean needLlmDownload = needsLlm(rebuildsRows, stt, projectFile, project);
+        boolean runStructuring = rebuildsRows;
+        boolean deleteCorruptRowsInLock = replaceCorruptRows;
 
         Path modelsDir;
         Path enginesDir;
@@ -123,12 +122,12 @@ final class PipelineDialog {
         }
         ModelStore store = new ModelStore(modelsDir);
         EngineStore engines = new EngineStore(enginesDir);
-        List<ModelSpec> missing = missingModels(store, stt, diar, needLlm, llmModel);
-        List<ModelSpec> ensure = modelsToEnsure(store, stt, diar, needLlm, llmModel);
-        List<EngineStore.Engine> requiredEngines = EngineStore.required(stt, needLlm);
+        List<ModelSpec> missing = missingModels(store, stt, diar, needLlmDownload, llmModel);
+        List<ModelSpec> ensure = modelsToEnsure(store, stt, diar, needLlmDownload, llmModel);
+        List<EngineStore.Engine> requiredEngines = EngineStore.required(stt, needLlmDownload);
         List<EngineStore.Engine> missingEngines = engines.missing(requiredEngines);
         if ((!missing.isEmpty() || !missingEngines.isEmpty())
-                && !confirmDownload(owner, store, missing, engines, missingEngines, needLlm ? llmModel : null)) {
+                && !confirmDownload(owner, store, missing, engines, missingEngines, needLlmDownload ? llmModel : null)) {
             store.close();
             engines.close();
             return;
@@ -172,7 +171,10 @@ final class PipelineDialog {
                     store.ensureDownloaded(spec, (done, unused) -> updateProgress(offset + done, total), token);
                     before += spec.expectedSize();
                 }
-                Pipeline.Opener<LlmClient> llmOpener = needLlm ? openLlm(store, llmModel) : null;
+                if (deleteCorruptRowsInLock) {
+                    deleteCorruptRowsIfStillUnreadable(projectFile);
+                }
+                Pipeline.Opener<LlmClient> llmOpener = runStructuring ? openLlm(store, llmModel) : null;
                 return Pipeline.run(projectFile, LocalEngines.transcriber(store), LocalEngines.diarizer(store),
                         llmOpener, (stage, f) -> {
                             updateMessage(label(stage, llmModel));
@@ -255,6 +257,15 @@ final class PipelineDialog {
         } catch (IOException e) {
             return e.getMessage() == null ? e.toString() : e.getMessage();
         }
+    }
+
+    /** 잠금 안에서 디스크의 project.json과 rows.json을 다시 읽어 여전히 손상된 경우에만 삭제한다(D-072). */
+    static boolean deleteCorruptRowsIfStillUnreadable(Path projectFile) throws IOException {
+        Project current = ProjectStore.load(projectFile);
+        if (unreadableRowsError(projectFile, current) == null) {
+            return false;
+        }
+        return Files.deleteIfExists(projectFile.toAbsolutePath().resolveSibling(ProjectFiles.ROWS));
     }
 
     static boolean needsLlm(boolean rebuildsRows, boolean sttPending, Path projectFile, Project project) {

@@ -16,7 +16,9 @@ import java.util.Map;
 import koja.core.Project;
 import koja.core.Project.SttSegment;
 import koja.core.ProjectFiles;
+import koja.core.ProjectStore;
 import koja.core.StageStore;
+import koja.core.StageStore.RowsResult;
 import koja.core.StageStore.SttResult;
 import koja.engine.LlamaModel;
 import koja.engine.Pipeline;
@@ -129,8 +131,18 @@ class PipelineDialogTest {
                 Map.of(Pipeline.ROWS, new Project.Stage("llama-server/gemma-4-e4b", true)));
 
         assertNull(PipelineDialog.unreadableRowsError(projectFile, structured));
+        ProjectStore.save(structured, projectFile);
+
         Files.writeString(rowsFile, "{corrupt", StandardCharsets.UTF_8);
         assertNotNull(PipelineDialog.unreadableRowsError(projectFile, structured));
+        assertTrue(PipelineDialog.deleteCorruptRowsIfStillUnreadable(projectFile));
+        assertFalse(Files.exists(rowsFile));
+
+        // 다른 창이 정상 rows.json으로 바꾼 뒤에는 잠금 안 재확인에서 삭제하지 않는다.
+        StageStore.saveRows(new RowsResult(StageStore.CURRENT_VERSION, "llama-server/gemma-4-e4b",
+                Project.VideoType.FREE, Map.of(), List.of(), List.of(), List.of()), rowsFile);
+        assertFalse(PipelineDialog.deleteCorruptRowsIfStillUnreadable(projectFile));
+        assertTrue(Files.exists(rowsFile));
     }
 
     @Test

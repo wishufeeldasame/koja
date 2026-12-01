@@ -20,6 +20,7 @@ import javafx.util.StringConverter;
 import koja.core.Project;
 import koja.core.Project.Row;
 import koja.core.Project.RowKind;
+import koja.core.StageStore.RowsResult;
 import koja.core.Timecode;
 import koja.ui.RowSplitMerge.SplitPlan;
 
@@ -27,11 +28,11 @@ import koja.ui.RowSplitMerge.SplitPlan;
 final class RowSplitDialog {
     private RowSplitDialog() {}
 
-    static Optional<Project> show(Window owner, Project project, int rowIndex) {
+    static Optional<Project> show(Window owner, Project project, int rowIndex, RowsResult rowsResult) {
         Row row = project.rows().get(rowIndex);
         boolean questionJa = row.kind() == RowKind.QUESTION_JA;
         boolean multiSegment = row.segIds().size() >= 2;
-        SplitPlan initial = RowSplitMerge.defaultSplitPlan(project, rowIndex);
+        SplitPlan initial = RowSplitMerge.defaultSplitPlan(project, rowIndex, rowsResult);
 
         VBox content = new VBox(10);
         content.setPadding(new Insets(14));
@@ -56,7 +57,7 @@ final class RowSplitDialog {
                     if (idx == null || idx <= 0 || idx >= row.segIds().size()) {
                         return "";
                     }
-                    SplitPlan plan = RowSplitMerge.splitPlanAtSegment(project, rowIndex, idx);
+                    SplitPlan plan = RowSplitMerge.splitPlanAtSegment(project, rowIndex, idx, rowsResult);
                     int leftLast = row.segIds().get(idx - 1);
                     int rightFirst = row.segIds().get(idx);
                     String time = plan.secondStartMs() == null ? "" : " (" + Timecode.format(plan.secondStartMs()) + ")";
@@ -73,7 +74,7 @@ final class RowSplitDialog {
                 if (idx == null) {
                     return;
                 }
-                SplitPlan plan = RowSplitMerge.splitPlanAtSegment(project, rowIndex, idx);
+                SplitPlan plan = RowSplitMerge.splitPlanAtSegment(project, rowIndex, idx, rowsResult);
                 firstKoField.setText(plan.firstKo() == null ? "" : plan.firstKo());
                 secondKoField.setText(plan.secondKo() == null ? "" : plan.secondKo());
                 firstJaField.setText(plan.firstJa() == null ? "" : plan.firstJa());
@@ -92,7 +93,7 @@ final class RowSplitDialog {
             Runnable refreshPreview = () -> {
                 int segSplit = multiSegment && segSplitBox.getValue() != null ? segSplitBox.getValue() : 0;
                 Long nextStart = RowSplitMerge.estimateSecondStartMs(
-                        project, row, segSplit, firstKoField.getText(), secondKoField.getText());
+                        project, row, segSplit, firstKoField.getText(), secondKoField.getText(), rowsResult);
                 updateTimePreview(timePreview, false, row.startMs(), nextStart, false);
             };
             firstKoField.textProperty().addListener((obs, oldText, newText) -> refreshPreview.run());
@@ -138,7 +139,8 @@ final class RowSplitDialog {
                         questionJa ? null : firstKoField.getText(),
                         questionJa ? null : secondKoField.getText(),
                         firstJaField.getText(),
-                        secondJaField.getText());
+                        secondJaField.getText(),
+                        rowsResult);
                 dialog.close();
             } catch (IllegalArgumentException ex) {
                 Alert alert = new Alert(Alert.AlertType.WARNING, ex.getMessage());

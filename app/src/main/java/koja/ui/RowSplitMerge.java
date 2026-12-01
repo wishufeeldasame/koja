@@ -1,6 +1,7 @@
 package koja.ui;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -11,6 +12,8 @@ import koja.core.Project.Row;
 import koja.core.Project.RowKind;
 import koja.core.Project.SttSegment;
 import koja.core.Project.Word;
+import koja.core.StageStore.RowsResult;
+import koja.core.StageStore.Unit;
 
 /**
  * 검수 행 분리·인접 행 병합의 순수 편집 연산(JavaFX 비의존).
@@ -29,11 +32,15 @@ final class RowSplitMerge {
 
     private RowSplitMerge() {}
 
-    /** 행 분리 대화상자에서 기본으로 제안할 분리 지점과 앞/뒤 텍스트를 계산한다. */
     static SplitPlan defaultSplitPlan(Project project, int rowIndex) {
+        return defaultSplitPlan(project, rowIndex, null);
+    }
+
+    /** 행 분리 대화상자에서 기본으로 제안할 분리 지점과 앞/뒤 텍스트를 계산한다. */
+    static SplitPlan defaultSplitPlan(Project project, int rowIndex, RowsResult rowsResult) {
         Row row = ReviewEdits.rowAt(project, rowIndex);
         if (row.segIds().size() >= 2) {
-            return splitPlanAtSegment(project, rowIndex, row.segIds().size() / 2);
+            return splitPlanAtSegment(project, rowIndex, row.segIds().size() / 2, rowsResult);
         }
         if (row.kind() == RowKind.QUESTION_JA) {
             String[] jaParts = splitTextNear(row.ja(), 0.5);
@@ -41,15 +48,19 @@ final class RowSplitMerge {
         }
         String[] koParts = splitTextNear(row.ko(), 0.5);
         String[] jaParts = ReviewEdits.isBlank(row.ja()) ? new String[] { row.ja(), null } : splitTextNear(row.ja(), 0.5);
-        Long secondStart = estimateSecondStartMs(project, row, 0, koParts[0], koParts[1]);
+        Long secondStart = estimateSecondStartMs(project, row, 0, koParts[0], koParts[1], rowsResult);
         return new SplitPlan(0, koParts[0], koParts[1], jaParts[0], jaParts[1], secondStart, false);
+    }
+
+    static SplitPlan splitPlanAtSegment(Project project, int rowIndex, int segSplitIndex) {
+        return splitPlanAtSegment(project, rowIndex, segSplitIndex, null);
     }
 
     /**
      * 복수 STT 구간으로 묶인 행에서 특정 구간 경계 기준의 분리 초안을 만든다.
      * 현재 행 텍스트가 부모 구간 전체 원문과 다르면(교정·일부 절 제외) 부모 원문으로 덮지 않고 현재 행 텍스트를 보존해 나눈다.
      */
-    static SplitPlan splitPlanAtSegment(Project project, int rowIndex, int segSplitIndex) {
+    static SplitPlan splitPlanAtSegment(Project project, int rowIndex, int segSplitIndex, RowsResult rowsResult) {
         Row row = ReviewEdits.rowAt(project, rowIndex);
         if (row.segIds().size() < 2) {
             throw new IllegalArgumentException("구간 경계 분리는 2개 이상의 구간을 가진 행에서만 가능합니다");
@@ -89,13 +100,24 @@ final class RowSplitMerge {
         }
         double jaRatio = splitRatio(firstKo, secondKo, segSplitIndex, row.segIds().size());
         String[] jaParts = ReviewEdits.isBlank(row.ja()) ? new String[] { row.ja(), null } : splitTextNear(row.ja(), jaRatio);
-        Long secondStart = estimateSecondStartMs(project, row, segSplitIndex, firstKo, secondKo);
+        Long secondStart = estimateSecondStartMs(project, row, segSplitIndex, firstKo, secondKo, rowsResult);
         return new SplitPlan(segSplitIndex, firstKo, secondKo, jaParts[0], jaParts[1], secondStart, !exactMatch);
+    }
+
+    static Project splitRow(
+            Project project,
+            int rowIndex,
+            int segSplitIndex,
+            String firstKo,
+            String secondKo,
+            String firstJa,
+            String secondJa) {
+        return splitRow(project, rowIndex, segSplitIndex, firstKo, secondKo, firstJa, secondJa, null);
     }
 
     /**
      * 선택한 행을 앞·뒤 두 행으로 나눈다.
-     * 복수 구간 행이면 segSplitIndex로 segIds를 나누고 뒤 행 시각은 뒤 첫 구간 STT 단어 시각에서 가져온다.
+     * 복수 구간 행이면 segSplitIndex로 segIds를 나누고 뒤 행 시각은 뒤 첫 구간(rows.json이 있으면 비무시 절) STT 단어 시각에서 가져온다.
      * 단일 구간(또는 구간 없음) 행이면 두 행이 원래 segIds를 공유하며, 현재 행 startMs의 단어부터 세어 뒤 행 시각을 맞춘다.
      */
     static Project splitRow(
@@ -105,7 +127,8 @@ final class RowSplitMerge {
             String firstKo,
             String secondKo,
             String firstJa,
-            String secondJa) {
+            String secondJa,
+            RowsResult rowsResult) {
         Row row = ReviewEdits.rowAt(project, rowIndex);
         List<Integer> firstSegIds;
         List<Integer> secondSegIds;
@@ -120,7 +143,7 @@ final class RowSplitMerge {
             secondSegIds = row.segIds();
         }
         boolean questionJa = row.kind() == RowKind.QUESTION_JA;
-        Long secondStart = questionJa ? null : estimateSecondStartMs(project, row, segSplitIndex, firstKo, secondKo);
+        Long secondStart = questionJa ? null : estimateSecondStartMs(project, row, segSplitIndex, firstKo, secondKo, rowsResult);
         String ko1 = questionJa ? null : (firstKo == null ? "" : firstKo.trim());
         String ko2 = questionJa ? null : (secondKo == null ? "" : secondKo.trim());
         String ja1 = normalizeOptionalText(firstJa, row.ja() == null);
@@ -196,15 +219,23 @@ final class RowSplitMerge {
     }
 
     static Long estimateSecondStartMs(
-            Project project, Row row, int segSplitIndex, String firstKo, String secondKo) {
+            Project project, Row row, int segSplitIndex, String firstKo, String secondKo, RowsResult rowsResult) {
         if (row.segIds().size() >= 2 && segSplitIndex > 0 && segSplitIndex < row.segIds().size()) {
             List<SttSegment> secondSegs = ReviewEdits.lookupSegments(
                     project, row.segIds().subList(segSplitIndex, row.segIds().size()));
             if (secondSegs.isEmpty()) {
                 return row.startMs();
             }
-            Long matched = wordStartMatchingPrefix(secondSegs.getFirst(), secondKo);
-            return matched != null ? matched : ReviewEdits.firstKoStartMs(secondSegs);
+            SttSegment firstOfSecond = secondSegs.getFirst();
+            List<Word> candidateWords = eligibleSecondWords(firstOfSecond, row, rowsResult);
+            Long matched = wordStartMatchingPrefix(candidateWords, secondKo);
+            if (matched != null) {
+                return matched;
+            }
+            if (!candidateWords.isEmpty()) {
+                return candidateWords.getFirst().startMs();
+            }
+            return ReviewEdits.firstKoStartMs(secondSegs);
         }
         if (row.segIds().size() == 1) {
             SttSegment seg = ReviewEdits.segmentMap(project).get(row.segIds().getFirst());
@@ -216,16 +247,44 @@ final class RowSplitMerge {
     }
 
     /**
-     * 뒤 행의 텍스트(secondKo)가 뒤 첫 STT 구간의 중간 절부터 시작할 때 실제 첫 단어 시각을 찾는다(D-040).
-     * 구간 앞부분에 무시된 절이 있어도 제외된 절의 시각 대신 실제 시작 단어 시각을 돌려준다.
+     * rows.json이 있으면 뒤 첫 구간의 비무시 절(또는 이 행이 복원한 절) 단어만 후보로 제한해
+     * 제외된 앞 절이 같은 단어로 시작하더라도 잘못된 시각을 고르지 않게 한다(절대 규칙 1).
      */
-    private static Long wordStartMatchingPrefix(SttSegment seg, String secondKo) {
-        String target = compactString(secondKo);
-        if (target.isEmpty()) {
-            return null;
+    private static List<Word> eligibleSecondWords(SttSegment seg, Row row, RowsResult rowsResult) {
+        if (rowsResult != null) {
+            Set<Integer> ignoredUnits = new HashSet<>(rowsResult.ignoredUnitIds());
+            Set<Integer> restoredUnits = ReviewEdits.restoredUnitIdsInRowId(row.id());
+            List<Word> unitWords = new ArrayList<>();
+            boolean hadUnitsForSeg = false;
+            for (Unit u : rowsResult.units()) {
+                if (u.segId() != seg.id()) {
+                    continue;
+                }
+                hadUnitsForSeg = true;
+                if (ignoredUnits.contains(u.id()) && !restoredUnits.contains(u.id())) {
+                    continue;
+                }
+                List<Word> ws = "ko".equals(u.lang()) || u.ko() == null ? u.words() : u.ko().words();
+                if (ws != null && !ws.isEmpty()) {
+                    unitWords.addAll(ws);
+                } else {
+                    String text = "ko".equals(u.lang()) ? u.text() : u.ko() == null ? "" : u.ko().text();
+                    unitWords.add(new Word(u.startMs(), u.endMs(), text == null ? "" : text));
+                }
+            }
+            if (hadUnitsForSeg && !unitWords.isEmpty()) {
+                return unitWords;
+            }
         }
-        List<Word> words = ReviewEdits.koWords(seg);
-        if (words.isEmpty()) {
+        return ReviewEdits.koWords(seg);
+    }
+
+    /**
+     * 뒤 행의 텍스트(secondKo)가 뒤 첫 STT 구간의 중간 절부터 시작할 때 실제 첫 단어 시각을 찾는다(D-040).
+     */
+    private static Long wordStartMatchingPrefix(List<Word> words, String secondKo) {
+        String target = compactString(secondKo);
+        if (target.isEmpty() || words == null || words.isEmpty()) {
             return null;
         }
         for (int i = 0; i < words.size(); i++) {
@@ -299,7 +358,7 @@ final class RowSplitMerge {
         return (double) segSplitIndex / segCount;
     }
 
-    private static boolean compactEquals(String a, String b) {
+    static boolean compactEquals(String a, String b) {
         return compactString(a).equals(compactString(b));
     }
 
