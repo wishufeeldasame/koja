@@ -38,6 +38,15 @@ final class JsonFiles {
         }
     }
 
+    /** 앱 리소스처럼 파일이 아닌 JSON. name은 오류 메시지용이다. */
+    static <T> T read(InputStream in, String name, Class<T> type) throws IOException {
+        try (in) {
+            return MAPPER.readValue(in, type);
+        } catch (JacksonException e) {
+            throw new IOException(name + "을(를) 읽을 수 없습니다", e);
+        }
+    }
+
     /** 임시 파일에 다 쓴 뒤 바꿔치기한다. 쓰다가 앱이 죽어도 기존 파일이 반쯤 덮이지 않는다. */
     static void write(Object value, Path file) throws IOException {
         Path dir = file.toAbsolutePath().getParent();
