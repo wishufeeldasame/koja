@@ -155,7 +155,7 @@ final class PipelineDialog {
                     store.ensureDownloaded(spec, (done, unused) -> updateProgress(offset + done, total), token);
                     before += spec.expectedSize();
                 }
-                Pipeline.Opener<LlmClient> llmOpener = needLlm ? openLlm(store, llmModel, token) : null;
+                Pipeline.Opener<LlmClient> llmOpener = needLlm ? openLlm(store, llmModel) : null;
                 return Pipeline.run(projectFile, LocalEngines.transcriber(store), LocalEngines.diarizer(store),
                         llmOpener, (stage, f) -> {
                             updateMessage(label(stage, llmModel));
@@ -260,11 +260,13 @@ final class PipelineDialog {
         return List.copyOf(result);
     }
 
-    private static Pipeline.Opener<LlmClient> openLlm(ModelStore store, LlamaModel model, CancelToken token) {
+    static Pipeline.Opener<LlmClient> openLlm(ModelStore store, LlamaModel model) {
         return () -> {
             Path modelPath = store.pathOf(model.spec());
+            // 확인창·다운로드 단계 뒤에 파일이 사라졌으면 몰래 받지 않고 중단해 다음 실행의 확인 절차를 밟게 한다(D-078).
             if (!Files.isRegularFile(modelPath)) {
-                return LlamaServerClient.open(store, model, null, token);
+                throw new IOException("LLM 모델 파일이 없습니다: " + modelPath
+                        + "\n다시 실행하면 다운로드 확인 후 모델을 받습니다.");
             }
             try {
                 return LlamaServerClient.builder(modelPath)

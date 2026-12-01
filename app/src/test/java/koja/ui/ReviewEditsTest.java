@@ -140,16 +140,54 @@ class ReviewEditsTest {
         Project hiddenAgain = ReviewEdits.hideRow(restored, 2, rowsResult);
         assertEquals(3, hiddenAgain.rows().size());
         assertEquals(2, ReviewEdits.hiddenItems(hiddenAgain, rowsResult).size());
+
+        // 복원한 ru2 행을 위 행(r2)과 병합해도 병합 ID(r2+ru2)가 단위를 추적해 숨긴 목록에 중복 노출되지 않는다.
+        Project mergedWithRestored = RowSplitMerge.mergeRows(restored, 1);
+        assertEquals("r2+ru2", mergedWithRestored.rows().get(1).id());
+        assertEquals(1, ReviewEdits.hiddenItems(mergedWithRestored, rowsResult).size());
     }
 
     @Test
-    void hideRowMovesExclusiveSegmentsToIgnoredAndBlocksSharedOrEmptySegments() {
+    void doesNotResurfaceIndividualUnitsAfterWholeIgnoredSegmentIsRestored() {
+        Project base = sampleProject();
+        // 구간 3의 모든 단위(10, 11)가 무시된 경우: project.ignoredSegIds에만 3이 있고 전체 복원 뒤 절이 다시 뜨면 안 된다.
+        Unit u1 = new Unit(1, 2, 4_000, 7_000, "ko", "S1", "안녕하세요. 반갑습니다.",
+                List.of(new Word(4_150, 5_100, "안녕하세요."), new Word(5_400, 6_800, "반갑습니다.")), null);
+        Unit u10 = new Unit(10, 3, 8_000, 9_000, "ko", "S2", "잠깐",
+                List.of(new Word(8_200, 8_900, "잠깐")), null);
+        Unit u11 = new Unit(11, 3, 9_000, 10_000, "ko", "S2", "쉬었다 갈게요",
+                List.of(new Word(9_100, 9_800, "쉬었다 갈게요")), null);
+        RowsResult rowsResult = new RowsResult(
+                StageStore.CURRENT_VERSION,
+                "llama-server/gemma-4-e4b",
+                VideoType.INTERVIEW_JA,
+                Map.of("S1", SpeakerRole.INTERVIEWEE, "S2", SpeakerRole.STAFF),
+                List.of(u1, u10, u11),
+                List.of(new UnitRow("r2", RowKind.LINE, List.of(1), List.of())),
+                List.of(10, 11));
+
+        assertEquals(1, ReviewEdits.hiddenItems(base, rowsResult).size());
+        Project restoredWhole = ReviewEdits.restoreIgnoredSegment(base, 3);
+        assertEquals(List.of(), ReviewEdits.hiddenItems(restoredWhole, rowsResult));
+    }
+
+    @Test
+    void hideRowProtectsEditedRowsAndBlocksSharedOrEmptySegments() {
         Project base = sampleProject();
 
+        // 번역(ja)이 있는 행 r2는 편집 손실 대상이라 기본 hideRow가 거부하고, 명시 확인(allowDiscardEdits=true) 때만 숨긴다.
         assertTrue(ReviewEdits.canHideRow(base, 1));
-        Project hidden = ReviewEdits.hideRow(base, 1);
-        assertEquals(2, hidden.rows().size());
-        assertEquals(List.of(2, 3), hidden.ignoredSegIds());
+        assertTrue(ReviewEdits.willLoseEditsOnHide(base, 1, null));
+        assertThrows(IllegalStateException.class, () -> ReviewEdits.hideRow(base, 1));
+        Project hiddenConfirmed = ReviewEdits.hideRow(base, 1, null, true);
+        assertEquals(2, hiddenConfirmed.rows().size());
+        assertEquals(List.of(2, 3), hiddenConfirmed.ignoredSegIds());
+
+        // STT 원문 그대로인 미편집 행은 확인 없이 바로 숨길 수 있다.
+        Project uneditedRowProject = ReviewEdits.restoreIgnoredSegment(base, 3);
+        assertFalse(ReviewEdits.willLoseEditsOnHide(uneditedRowProject, 2, null));
+        Project hiddenLossless = ReviewEdits.hideRow(uneditedRowProject, 2);
+        assertEquals(List.of(3), hiddenLossless.ignoredSegIds());
 
         // 두 행이 같은 segId(1)를 공유하면 숨긴 행이 복구 불가하므로 숨기기를 막는다(D-033).
         Project shared = new Project(
@@ -230,14 +268,61 @@ class ReviewEditsTest {
         assertEquals("질문입니다", qjaFromJa.ja());
         assertEquals(List.of(), qjaFromJa.flags());
 
-        // QUESTION_JA → LINE: 연결된 STT 구간에서 시간·화자·한국어 후보 복구
+        // QUESTION_JA → LINE: 연결된 STT 구간에서 시간·화자·한국어 후보 복구 + 비한국어 후보라 TEXT_UNSURE 포함
         Project backToLine = ReviewEdits.setRowKind(base, 0, RowKind.LINE);
         Row restored = backToLine.rows().get(0);
         assertEquals(RowKind.LINE, restored.kind());
         assertEquals(1_200L, restored.startMs());
         assertEquals("S2", restored.speakerId());
         assertEquals("첫 답변입니다", restored.ko());
-        assertEquals(List.of(Flag.SPEAKER_UNSURE), restored.flags());
+        assertEquals(List.of(Flag.SPEAKER_UNSURE, Flag.TEXT_UNSURE), restored.flags());
+    }
+
+    @Test
+    void setRowKindUsesOnlyRowUnitsFromRowsJsonAndFlagsEmptyKo() {
+        // 구간 1에 일본어 질문 절(unit 1, ko 후보 없음, 확정 화자 S1)과 한국어 답변 절(unit 2)이 함께 있는 경우
+        SttSegment mixedSeg = new SttSegment(1, 1_000, 5_000, "質問です 답변입니다", "ja", "S1",
+                List.of(new Word(1_100, 2_500, "質問です"), new Word(3_000, 4_800, "답변입니다")),
+                new KoCandidate("전체 후보", List.of(new Word(1_200, 4_800, "전체 후보"))));
+        Unit uQuestion = new Unit(1, 1, 1_000, 2_600, "ja", "S1", "質問です",
+                List.of(new Word(1_100, 2_500, "質問です")), null);
+        Unit uAnswer = new Unit(2, 1, 2_900, 5_000, "ko", "S2", "답변입니다",
+                List.of(new Word(3_000, 4_800, "답변입니다")), null);
+        RowsResult rowsResult = new RowsResult(
+                StageStore.CURRENT_VERSION,
+                "llama-server/gemma-4-e4b",
+                VideoType.INTERVIEW_JA,
+                Map.of("S1", SpeakerRole.INTERVIEWER_JA, "S2", SpeakerRole.INTERVIEWEE),
+                List.of(uQuestion, uAnswer),
+                List.of(
+                        new UnitRow("q1", RowKind.QUESTION_JA, List.of(1), List.of()),
+                        new UnitRow("a1", RowKind.LINE, List.of(2), List.of())),
+                List.of());
+        Project project = new Project(
+                Project.CURRENT_VERSION,
+                new Project.Source("a.mp4", 6_000),
+                new Project.Meta("t", "", List.of()),
+                VideoType.INTERVIEW_JA,
+                List.of(new Speaker("S1", "인터뷰어", true), new Speaker("S2", "선수A", true)),
+                List.of(mixedSeg),
+                List.of(
+                        new Row("q1", RowKind.QUESTION_JA, null, null, null, "質問です", List.of(1), List.of()),
+                        new Row("a1", RowKind.LINE, 3_000L, "S2", "답변입니다", null, List.of(1), List.of())),
+                List.of(), "valorant", Map.of());
+
+        // q1(unit 1만 속함, ko 후보 없음)을 LINE으로 바꾸면 부모 구간 전체 후보("전체 후보")를 당기지 않고 빈 칸 + TEXT_UNSURE를 단다.
+        Row q1AsLine = ReviewEdits.setRowKind(project, 0, RowKind.LINE, rowsResult).rows().get(0);
+        assertEquals(RowKind.LINE, q1AsLine.kind());
+        assertEquals(1_100L, q1AsLine.startMs());
+        assertEquals("S1", q1AsLine.speakerId());
+        assertEquals("", q1AsLine.ko());
+        assertEquals(List.of(Flag.TEXT_UNSURE), q1AsLine.flags());
+
+        // a1(unit 2만 속함, lang=ko)을 QUESTION_JA로 바꾸면 unit 1의 일본어 질문("質問です")을 복사하지 않는다.
+        Row a1AsQuestionJa = ReviewEdits.setRowKind(project, 1, RowKind.QUESTION_JA, rowsResult).rows().get(1);
+        assertEquals(RowKind.QUESTION_JA, a1AsQuestionJa.kind());
+        assertEquals("", a1AsQuestionJa.ja());
+        assertEquals(List.of(Flag.TEXT_UNSURE), a1AsQuestionJa.flags());
     }
 
     @Test

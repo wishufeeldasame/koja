@@ -88,6 +88,12 @@ final class RowSplitDialog {
 
         updateTimePreview(timePreview, questionJa, row.startMs(), initial.secondStartMs(),
                 initial.textPreservedFromRow());
+        if (!multiSegment && !questionJa) {
+            firstKoField.textProperty().addListener((obs, oldText, newText) -> {
+                Long nextStart = RowSplitMerge.estimateSecondStartMs(project, row, 0, newText);
+                updateTimePreview(timePreview, false, row.startMs(), nextStart, false);
+            });
+        }
 
         if (questionJa) {
             content.getChildren().addAll(

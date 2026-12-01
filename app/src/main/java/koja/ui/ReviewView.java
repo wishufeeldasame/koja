@@ -15,7 +15,9 @@ import javafx.collections.ObservableList;
 import javafx.geometry.Insets;
 import javafx.geometry.Orientation;
 import javafx.geometry.Pos;
+import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
+import javafx.scene.control.ButtonType;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.ContextMenu;
 import javafx.scene.control.Label;
@@ -336,7 +338,21 @@ final class ReviewView extends SplitPane {
             return;
         }
         commitActiveEdit();
-        applyEdit(ReviewEdits.hideRow(project, idx, rowsResult), idx);
+        boolean discardEdits = false;
+        if (ReviewEdits.willLoseEditsOnHide(project, idx, rowsResult)) {
+            Alert confirm = new Alert(
+                    Alert.AlertType.CONFIRMATION,
+                    "이 행의 교정·번역·화자·종류·묶음 변경은 숨긴 뒤 되살릴 때 저장되지 않고 원래 STT 구간 기준으로 복구됩니다.\n계속 숨길까요?",
+                    ButtonType.OK,
+                    ButtonType.CANCEL);
+            confirm.initOwner(getScene().getWindow());
+            confirm.setHeaderText("편집된 행 숨기기");
+            if (confirm.showAndWait().filter(ButtonType.OK::equals).isEmpty()) {
+                return;
+            }
+            discardEdits = true;
+        }
+        applyEdit(ReviewEdits.hideRow(project, idx, rowsResult, discardEdits), idx);
     }
 
     private void restoreIgnored(HiddenItem item) {
@@ -399,7 +415,7 @@ final class ReviewView extends SplitPane {
         col.setCellValueFactory(c -> new ReadOnlyObjectWrapper<>(c.getValue().kind()));
         col.setCellFactory(c -> new ReviewCells.KindCell((idx, chosen) -> {
             if (project != null && idx >= 0 && idx < project.rows().size()) {
-                applyEdit(ReviewEdits.setRowKind(project, idx, chosen), idx);
+                applyEdit(ReviewEdits.setRowKind(project, idx, chosen, rowsResult), idx);
             }
         }));
         return col;

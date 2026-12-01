@@ -2,6 +2,7 @@ package koja.ui;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -100,6 +101,15 @@ class PipelineDialogTest {
             List<ModelSpec> noLlm = PipelineDialog.missingModels(
                     store, false, false, false, LlamaModel.GEMMA_4_26B);
             assertEquals(List.of(), noLlm);
+        }
+    }
+
+    @Test
+    void openLlmFailsWithoutDownloadingWhenModelFileDisappeared() {
+        try (ModelStore store = new ModelStore(tmp)) {
+            IOException ex = assertThrows(IOException.class,
+                    () -> PipelineDialog.openLlm(store, LlamaModel.GEMMA_4_E4B).open());
+            assertTrue(ex.getMessage().contains("LLM 모델 파일이 없습니다"), ex.getMessage());
         }
     }
 

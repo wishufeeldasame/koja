@@ -9,6 +9,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import koja.core.Project;
 import koja.core.Project.Flag;
@@ -21,6 +23,7 @@ import koja.core.Project.VideoType;
 import koja.core.Project.Word;
 import koja.core.StageStore.RowsResult;
 import koja.core.StageStore.Unit;
+import koja.core.StageStore.UnitRow;
 
 /**
  * 검수 화면의 순수 데이터 편집 연산(JavaFX 비의존).
@@ -31,6 +34,7 @@ final class ReviewEdits {
     private static final String KOREAN = "ko";
     private static final String JAPANESE = "ja";
     static final String RESTORED_UNIT_PREFIX = "ru";
+    private static final Pattern RESTORED_UNIT_TOKEN = Pattern.compile("(?:^|\\+)ru(\\d+)(?=$|_|\\+)");
 
     /** 숨긴 구간 패널에 표시할 항목(전체 STT 구간 또는 rows.json의 일부 무시 단위, D-033·D-073). */
     record HiddenItem(
@@ -85,23 +89,30 @@ final class ReviewEdits {
         return replaceRow(project, rowIndex, updated);
     }
 
-    /**
-     * 행 종류를 바꾼다. QUESTION_JA로 바꿀 때는 시간·화자·한국어 칸과 SPEAKER_UNSURE를 비우고(설계 5장),
-     * 일본어 STT 원문이 확인된 구간만 ja를 자동 채우며 없으면 빈 칸과 TEXT_UNSURE를 남긴다(절대 규칙 2).
-     */
     static Project setRowKind(Project project, int rowIndex, RowKind kind) {
+        return setRowKind(project, rowIndex, kind, null);
+    }
+
+    /**
+     * 행 종류를 바꾼다. rows.json이 있으면 해당 행에 실제로 속한 절(Unit)만 참조해 다른 절의 원문이 섞이지 않게 하고,
+     * 편집으로 절 대응을 잃었거나 한국어·일본어 원문이 없으면 비우고 TEXT_UNSURE를 단다(절대 규칙 1·2).
+     */
+    static Project setRowKind(Project project, int rowIndex, RowKind kind, RowsResult rowsResult) {
         Objects.requireNonNull(kind, "kind");
         Row row = rowAt(project, rowIndex);
         if (row.kind() == kind) {
             return project;
         }
+        List<Unit> matchedUnits = findMatchingUnits(row, rowsResult);
         if (kind == RowKind.QUESTION_JA) {
             List<Flag> flags = withoutFlag(row.flags(), Flag.SPEAKER_UNSURE);
             String ja = row.ja();
             if (isBlank(ja)) {
-                String jaFromStt = joinJapaneseSegmentText(project, row.segIds());
-                if (!jaFromStt.isEmpty()) {
-                    ja = jaFromStt;
+                String jaFromSource = rowsResult != null
+                        ? joinJapaneseUnitText(matchedUnits)
+                        : joinJapaneseSegmentText(project, row.segIds());
+                if (!jaFromSource.isEmpty()) {
+                    ja = jaFromSource;
                 } else {
                     ja = "";
                     flags = withFlag(flags, Flag.TEXT_UNSURE);
@@ -111,13 +122,42 @@ final class ReviewEdits {
             return replaceRow(project, rowIndex, updated);
         }
         if (row.kind() == RowKind.QUESTION_JA) {
-            List<SttSegment> segs = lookupSegments(project, row.segIds());
-            Long startMs = segs.isEmpty() ? 0L : firstKoStartMs(segs);
-            String speakerId = segs.isEmpty() ? null : segs.getFirst().speakerId();
-            String ko = isBlank(row.ko()) ? joinSegmentKo(segs) : row.ko();
+            Long startMs;
+            String speakerId;
+            String ko;
+            boolean autoFilledNonKorean = false;
+            if (rowsResult != null) {
+                if (!matchedUnits.isEmpty()) {
+                    startMs = firstKoUnitStartMs(matchedUnits);
+                    speakerId = matchedUnits.getFirst().speakerId();
+                    if (isBlank(row.ko())) {
+                        ko = joinUnitKo(matchedUnits);
+                        autoFilledNonKorean = matchedUnits.stream().anyMatch(u -> !KOREAN.equals(u.lang()));
+                    } else {
+                        ko = row.ko();
+                    }
+                } else {
+                    startMs = 0L;
+                    speakerId = null;
+                    ko = isBlank(row.ko()) ? "" : row.ko();
+                }
+            } else {
+                List<SttSegment> segs = lookupSegments(project, row.segIds());
+                startMs = segs.isEmpty() ? 0L : firstKoStartMs(segs);
+                speakerId = segs.isEmpty() ? null : segs.getFirst().speakerId();
+                if (isBlank(row.ko())) {
+                    ko = joinSegmentKo(segs);
+                    autoFilledNonKorean = segs.stream().anyMatch(s -> !KOREAN.equals(s.lang()));
+                } else {
+                    ko = row.ko();
+                }
+            }
             List<Flag> flags = row.flags();
             if (speakerId == null || !isSpeakerConfirmed(project, speakerId)) {
                 flags = withFlag(flags, Flag.SPEAKER_UNSURE);
+            }
+            if (isBlank(ko) || autoFilledNonKorean) {
+                flags = withFlag(flags, Flag.TEXT_UNSURE);
             }
             Row updated = new Row(row.id(), kind, startMs, speakerId, ko, row.ja(), row.segIds(), flags);
             return replaceRow(project, rowIndex, updated);
@@ -231,7 +271,10 @@ final class ReviewEdits {
         return copy(project, project.videoType(), List.copyOf(speakers), project.rows(), project.ignoredSegIds());
     }
 
-    /** 숨긴 구간(project.ignoredSegIds)과 rows.json의 일부 무시 단위(ignoredUnitIds)를 시간 순으로 합쳐 돌려준다(D-033·D-073). */
+    /**
+     * 숨긴 구간(project.ignoredSegIds)과 rows.json의 일부만 무시된 절(ignoredUnitIds)을 시간 순으로 합친다(D-033·D-073).
+     * 모든 절이 무시된 구간은 project.ignoredSegIds로만 관리하므로, 전체 복원 뒤 개별 절이 중복 노출되지 않는다.
+     */
     static List<HiddenItem> hiddenItems(Project project, RowsResult rowsResult) {
         Objects.requireNonNull(project, "project");
         List<HiddenItem> result = new ArrayList<>();
@@ -245,15 +288,23 @@ final class ReviewEdits {
             }
         }
         if (rowsResult != null && !rowsResult.ignoredUnitIds().isEmpty()) {
-            Set<String> existingRowIds = project.rows().stream().map(Row::id).collect(Collectors.toSet());
-            Map<Integer, Unit> unitById = new HashMap<>(rowsResult.units().size() * 2);
-            for (Unit u : rowsResult.units()) {
-                unitById.put(u.id(), u);
+            Map<Integer, Unit> unitById = unitMap(rowsResult);
+            // rows.json의 행이 하나라도 쓰는 segId만 "일부 절만 무시된 구간"이다.
+            Set<Integer> partiallyUsedSegs = new HashSet<>();
+            for (UnitRow ur : rowsResult.rows()) {
+                for (Integer uid : ur.unitIds()) {
+                    Unit u = unitById.get(uid);
+                    if (u != null) {
+                        partiallyUsedSegs.add(u.segId());
+                    }
+                }
             }
+            Set<Integer> restoredUnits = restoredUnitIdsInProject(project);
             for (Integer unitId : rowsResult.ignoredUnitIds()) {
                 Unit u = unitById.get(unitId);
-                if (u != null && !ignoredSegs.contains(u.segId())
-                        && !existingRowIds.contains(RESTORED_UNIT_PREFIX + u.id())) {
+                if (u != null && partiallyUsedSegs.contains(u.segId())
+                        && !ignoredSegs.contains(u.segId())
+                        && !restoredUnits.contains(u.id())) {
                     result.add(new HiddenItem(u.segId(), u.id(), u.startMs(), u.endMs(),
                             u.speakerId(), u.lang(), u.text(), u.ko(), u.words()));
                 }
@@ -300,22 +351,14 @@ final class ReviewEdits {
         if (rowsResult == null || !rowsResult.ignoredUnitIds().contains(unitId)) {
             throw new IllegalArgumentException("무시 단위 목록에 없는 단위 ID입니다: " + unitId);
         }
-        Unit target = null;
-        for (Unit u : rowsResult.units()) {
-            if (u.id() == unitId) {
-                target = u;
-                break;
-            }
-        }
+        Unit target = unitMap(rowsResult).get(unitId);
         if (target == null) {
             throw new IllegalArgumentException("rows.json에 없는 단위 ID입니다: " + unitId);
         }
-        String rowId = RESTORED_UNIT_PREFIX + unitId;
-        for (Row r : project.rows()) {
-            if (rowId.equals(r.id())) {
-                throw new IllegalArgumentException("이미 복구된 단위입니다: " + unitId);
-            }
+        if (restoredUnitIdsInProject(project).contains(unitId)) {
+            throw new IllegalArgumentException("이미 복구된 단위입니다: " + unitId);
         }
+        String rowId = RESTORED_UNIT_PREFIX + unitId;
         Row restored = buildRestoredRow(project, rowId, target.segId(), target.lang(), target.speakerId(),
                 target.text(), target.ko(), target.words(), target.startMs());
         List<Row> rows = insertByTime(project.rows(), restored, target.segId(), segmentMap(project));
@@ -325,14 +368,14 @@ final class ReviewEdits {
     /**
      * 행을 복구 가능하게 숨길 수 있는지 확인한다(D-033).
      * 연결된 STT 구간이 없거나 다른 행과 구간 ID를 공유하는 행은 숨기면 복구할 수 없으므로 막는다.
-     * 단, rows.json 무시 단위에서 복구한 행(ru<unitId>)은 제거 시 해당 단위가 다시 숨긴 목록에 돌아오므로 허용한다.
+     * 단, rows.json 무시 단위에서 복구한 단일 행(ru<unitId>)은 제거 시 해당 단위가 다시 숨긴 목록에 돌아오므로 허용한다.
      */
     static boolean canHideRow(Project project, int rowIndex, RowsResult rowsResult) {
         if (project == null || rowIndex < 0 || rowIndex >= project.rows().size()) {
             return false;
         }
         Row target = project.rows().get(rowIndex);
-        if (isRestoredUnitRow(target, rowsResult)) {
+        if (isPureRestoredUnitRow(target, rowsResult)) {
             return true;
         }
         if (target.segIds().isEmpty()) {
@@ -356,15 +399,53 @@ final class ReviewEdits {
         return canHideRow(project, rowIndex, null);
     }
 
-    static Project hideRow(Project project, int rowIndex) {
-        return hideRow(project, rowIndex, null);
+    /**
+     * 이 행을 숨긴 뒤 되살릴 때 교정·번역·화자·종류·묶음 변경이 사라지는지 확인한다.
+     * project.json은 숨긴 행을 별도 저장하지 않고 ignoredSegIds만 보관하므로 편집 손실 여부를 사전에 알린다.
+     */
+    static boolean willLoseEditsOnHide(Project project, int rowIndex, RowsResult rowsResult) {
+        Row target = rowAt(project, rowIndex);
+        if (isPureRestoredUnitRow(target, rowsResult)) {
+            Integer unitId = pureRestoredUnitId(target.id());
+            Unit unit = unitId == null ? null : unitMap(rowsResult).get(unitId);
+            if (unit == null) {
+                return true;
+            }
+            Row baseline = buildRestoredRow(project, target.id(), unit.segId(), unit.lang(), unit.speakerId(),
+                    unit.text(), unit.ko(), unit.words(), unit.startMs());
+            return !sameEditableContent(target, baseline);
+        }
+        if (target.segIds().size() != 1) {
+            return true;
+        }
+        SttSegment seg = segmentMap(project).get(target.segIds().getFirst());
+        if (seg == null) {
+            return true;
+        }
+        Row baseline = buildRestoredRow(project, target.id(), seg.id(), seg.lang(), seg.speakerId(),
+                seg.text(), seg.ko(), seg.words(), seg.startMs());
+        return !sameEditableContent(target, baseline);
     }
 
-    /** 검수 행을 숨긴다. 복구 불가한 공유 구간·빈 구간 행은 거부해 편집 손실을 막는다(D-033). */
+    static Project hideRow(Project project, int rowIndex) {
+        return hideRow(project, rowIndex, null, false);
+    }
+
     static Project hideRow(Project project, int rowIndex, RowsResult rowsResult) {
+        return hideRow(project, rowIndex, rowsResult, false);
+    }
+
+    /**
+     * 검수 행을 숨긴다.
+     * 복구 불가한 공유 구간·빈 구간 행은 거부하며, 편집·번역 내용이 있는 행은 allowDiscardEdits=true 확인 없이는 숨기지 않는다.
+     */
+    static Project hideRow(Project project, int rowIndex, RowsResult rowsResult, boolean allowDiscardEdits) {
         Row removed = rowAt(project, rowIndex);
         if (!canHideRow(project, rowIndex, rowsResult)) {
             throw new IllegalArgumentException("다른 행과 STT 구간을 공유하거나 연결된 구간이 없어 숨길 수 없습니다");
+        }
+        if (!allowDiscardEdits && willLoseEditsOnHide(project, rowIndex, rowsResult)) {
+            throw new IllegalStateException("교정·번역·화자·종류 변경이 있는 행은 확인 없이 숨길 수 없습니다");
         }
         List<Row> remaining = new ArrayList<>(project.rows().size() - 1);
         for (int i = 0; i < project.rows().size(); i++) {
@@ -372,13 +453,51 @@ final class ReviewEdits {
                 remaining.add(project.rows().get(i));
             }
         }
-        if (isRestoredUnitRow(removed, rowsResult)) {
+        if (isPureRestoredUnitRow(removed, rowsResult)) {
             return copy(project, project.videoType(), project.speakers(), List.copyOf(remaining),
                     project.ignoredSegIds());
         }
         Set<Integer> nextIgnored = new TreeSet<>(project.ignoredSegIds());
         nextIgnored.addAll(removed.segIds());
         return copy(project, project.videoType(), project.speakers(), List.copyOf(remaining), List.copyOf(nextIgnored));
+    }
+
+    /** 행 ID 문자열에 포함된 모든 복원 단위 ID(ru<N>)를 추출한다. 병합·분리 후에도 추적을 유지한다. */
+    static Set<Integer> restoredUnitIdsInRowId(String rowId) {
+        if (rowId == null || rowId.isEmpty()) {
+            return Set.of();
+        }
+        Set<Integer> ids = new TreeSet<>();
+        Matcher m = RESTORED_UNIT_TOKEN.matcher(rowId);
+        while (m.find()) {
+            try {
+                ids.add(Integer.parseInt(m.group(1)));
+            } catch (NumberFormatException ignored) {
+                // 정수 범위를 넘는 토큰은 무시한다.
+            }
+        }
+        return ids;
+    }
+
+    static Set<Integer> restoredUnitIdsInProject(Project project) {
+        Set<Integer> ids = new HashSet<>();
+        for (Row r : project.rows()) {
+            ids.addAll(restoredUnitIdsInRowId(r.id()));
+        }
+        return ids;
+    }
+
+    /** 두 행을 병합할 때 뒤 행에만 있던 복원 단위 ID(+ru<N>)를 병합 행 ID에 보존한다. */
+    static String mergeRowIds(String firstId, String secondId) {
+        Set<Integer> firstUnits = restoredUnitIdsInRowId(firstId);
+        Set<Integer> secondUnits = restoredUnitIdsInRowId(secondId);
+        StringBuilder sb = new StringBuilder(firstId);
+        for (Integer unitId : secondUnits) {
+            if (!firstUnits.contains(unitId)) {
+                sb.append('+').append(RESTORED_UNIT_PREFIX).append(unitId);
+            }
+        }
+        return sb.toString();
     }
 
     /** STT 구간에서 한국어 행 시작 시각(첫 단어 시각, 없으면 구간 시작, D-040)을 구한다. */
@@ -429,16 +548,6 @@ final class ReviewEdits {
 
     static String joinSegmentText(Project project, List<Integer> segIds) {
         return lookupSegments(project, segIds).stream()
-                .map(SttSegment::text)
-                .filter(Objects::nonNull)
-                .map(String::trim)
-                .filter(s -> !s.isEmpty())
-                .collect(Collectors.joining(" "));
-    }
-
-    private static String joinJapaneseSegmentText(Project project, List<Integer> segIds) {
-        return lookupSegments(project, segIds).stream()
-                .filter(s -> JAPANESE.equals(s.lang()))
                 .map(SttSegment::text)
                 .filter(Objects::nonNull)
                 .map(String::trim)
@@ -529,6 +638,104 @@ final class ReviewEdits {
         return s == null || s.isBlank();
     }
 
+    private static List<Unit> findMatchingUnits(Row row, RowsResult rowsResult) {
+        if (rowsResult == null) {
+            return List.of();
+        }
+        Map<Integer, Unit> byId = unitMap(rowsResult);
+        if (isPureRestoredUnitRow(row, rowsResult)) {
+            Integer unitId = pureRestoredUnitId(row.id());
+            Unit u = unitId == null ? null : byId.get(unitId);
+            if (u != null && List.of(u.segId()).equals(row.segIds())) {
+                return List.of(u);
+            }
+            return List.of();
+        }
+        for (UnitRow ur : rowsResult.rows()) {
+            if (Objects.equals(ur.id(), row.id())) {
+                List<Unit> units = new ArrayList<>(ur.unitIds().size());
+                Set<Integer> segs = new TreeSet<>();
+                for (Integer uid : ur.unitIds()) {
+                    Unit u = byId.get(uid);
+                    if (u != null) {
+                        units.add(u);
+                        segs.add(u.segId());
+                    }
+                }
+                if (List.copyOf(segs).equals(row.segIds())) {
+                    return List.copyOf(units);
+                }
+                return List.of();
+            }
+        }
+        return List.of();
+    }
+
+    private static Map<Integer, Unit> unitMap(RowsResult rowsResult) {
+        Map<Integer, Unit> map = new HashMap<>(rowsResult.units().size() * 2);
+        for (Unit u : rowsResult.units()) {
+            map.put(u.id(), u);
+        }
+        return map;
+    }
+
+    private static String joinJapaneseSegmentText(Project project, List<Integer> segIds) {
+        return lookupSegments(project, segIds).stream()
+                .filter(s -> JAPANESE.equals(s.lang()))
+                .map(SttSegment::text)
+                .filter(Objects::nonNull)
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .collect(Collectors.joining(" "));
+    }
+
+    private static String joinJapaneseUnitText(List<Unit> units) {
+        return units.stream()
+                .filter(u -> JAPANESE.equals(u.lang()))
+                .map(Unit::text)
+                .filter(Objects::nonNull)
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .collect(Collectors.joining(" "));
+    }
+
+    private static String unitKoText(Unit u) {
+        return KOREAN.equals(u.lang()) ? (u.text() == null ? "" : u.text()) : u.ko() == null ? "" : u.ko().text();
+    }
+
+    private static long unitStartMs(Unit u) {
+        List<Word> words = KOREAN.equals(u.lang()) || u.ko() == null ? u.words() : u.ko().words();
+        return words == null || words.isEmpty() ? u.startMs() : words.getFirst().startMs();
+    }
+
+    private static long firstKoUnitStartMs(List<Unit> units) {
+        for (Unit u : units) {
+            if (!unitKoText(u).isBlank()) {
+                return unitStartMs(u);
+            }
+        }
+        return unitStartMs(units.getFirst());
+    }
+
+    private static String joinUnitKo(List<Unit> units) {
+        return units.stream()
+                .map(ReviewEdits::unitKoText)
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .collect(Collectors.joining(" "));
+    }
+
+    private static boolean sameEditableContent(Row a, Row b) {
+        return a.kind() == b.kind()
+                && Objects.equals(a.speakerId(), b.speakerId())
+                && Objects.equals(normalizeEmpty(a.ko()), normalizeEmpty(b.ko()))
+                && Objects.equals(normalizeEmpty(a.ja()), normalizeEmpty(b.ja()));
+    }
+
+    private static String normalizeEmpty(String s) {
+        return s == null ? "" : s.trim();
+    }
+
     private static Row buildRestoredRow(
             Project project,
             String rowId,
@@ -579,17 +786,32 @@ final class ReviewEdits {
         return List.copyOf(rows);
     }
 
-    private static boolean isRestoredUnitRow(Row row, RowsResult rowsResult) {
-        if (rowsResult == null || row.id() == null || !row.id().startsWith(RESTORED_UNIT_PREFIX)) {
-            return false;
+    private static Integer pureRestoredUnitId(String rowId) {
+        if (rowId == null || !rowId.startsWith(RESTORED_UNIT_PREFIX)) {
+            return null;
         }
-        String suffix = row.id().substring(RESTORED_UNIT_PREFIX.length());
+        String suffix = rowId.substring(RESTORED_UNIT_PREFIX.length());
+        if (suffix.isEmpty()) {
+            return null;
+        }
+        for (int i = 0; i < suffix.length(); i++) {
+            if (!Character.isDigit(suffix.charAt(i))) {
+                return null;
+            }
+        }
         try {
-            int unitId = Integer.parseInt(suffix);
-            return rowsResult.ignoredUnitIds().contains(unitId);
+            return Integer.parseInt(suffix);
         } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private static boolean isPureRestoredUnitRow(Row row, RowsResult rowsResult) {
+        if (rowsResult == null) {
             return false;
         }
+        Integer unitId = pureRestoredUnitId(row.id());
+        return unitId != null && rowsResult.ignoredUnitIds().contains(unitId);
     }
 
     private static Long effectiveStartMs(Row row, Map<Integer, SttSegment> byId) {

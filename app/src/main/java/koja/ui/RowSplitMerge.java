@@ -179,7 +179,8 @@ final class RowSplitMerge {
                 && !first.speakerId().equals(second.speakerId())) {
             flags = ReviewEdits.withFlag(flags, Flag.SPEAKER_UNSURE);
         }
-        Row merged = new Row(first.id(), first.kind(), startMs, speakerId, ko, ja, List.copyOf(segUnion), flags);
+        String mergedId = ReviewEdits.mergeRowIds(first.id(), second.id());
+        Row merged = new Row(mergedId, first.kind(), startMs, speakerId, ko, ja, List.copyOf(segUnion), flags);
 
         List<Row> nextRows = new ArrayList<>(project.rows().size() - 1);
         for (int i = 0; i < project.rows().size(); i++) {
@@ -194,7 +195,7 @@ final class RowSplitMerge {
                 project.ignoredSegIds());
     }
 
-    private static Long estimateSecondStartMs(Project project, Row row, int segSplitIndex, String firstKo) {
+    static Long estimateSecondStartMs(Project project, Row row, int segSplitIndex, String firstKo) {
         if (row.segIds().size() >= 2 && segSplitIndex > 0 && segSplitIndex < row.segIds().size()) {
             List<SttSegment> secondSegs = ReviewEdits.lookupSegments(
                     project, row.segIds().subList(segSplitIndex, row.segIds().size()));
