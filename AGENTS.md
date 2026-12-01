@@ -133,13 +133,20 @@ scripts/bundle_llama.sh    # 맥 설치파일에 넣을 llama.cpp b12655 llama-s
 - 릴리스는 `develop` → `main` PR을 **merge commit**으로 병합한다. squash나 GitHub rebase 병합은 커밋을 새로 만들어 두 브랜치 이력이 갈라진다. 릴리스 PR에서 `CHANGELOG.md`의 `Unreleased`를 버전으로 바꾼다.
 - 작업 브랜치 이름은 `<종류>/<짧은 설명>`, 예: `feat/review-table`, `docs/decision-log`.
 - 커밋은 작은 단위로 하고, 메시지는 Conventional Commits 형식으로 쓴다. squash 병합 커밋 메시지는 PR 제목이므로 PR 제목도 같은 형식으로 쓴다.
-- 리뷰 흐름: 푸시 전 로컬 검사(`./gradlew test`, `python3 scripts/sync_agents.py --check`, `git diff --stat`으로 비공개 경로 확인) → **draft PR** 업로드 → **작성한 도구와 다른 모델**이 리뷰하고 결과를 PR 코멘트로 기록 → 작성자가 같은 PR에서 수정 → draft 해제 후 병합.
-  - 기본 리뷰어는 Codex(`codex-review` 스킬, 안 되면 `/code-review`)다. Codex가 작성한 PR은 Claude Code `/code-review`로 한다.
-  - 확실한 문제(버그, 보안, 데이터 손실)는 고치고, 취향 지적은 사용자에게 선택지로 남긴다.
+- 리뷰 흐름: 푸시 전 자가 점검 및 로컬 검사(`./gradlew test`, `python3 scripts/sync_agents.py --check`, `git diff --stat`으로 비공개 경로 확인) → **draft PR** 업로드 → **작성한 도구와 다른 모델**이 리뷰하고 결과를 PR 코멘트로 기록(최대 2회 상한, D-083) → 작성자가 같은 PR에서 수정 → 2차 회귀 확인 후 draft 해제·병합.
+  - **PR 전 자가 점검**: draft PR을 올리기 전 작성자가 `spec-reviewer`·`cross-platform-checker` 관점 점검과 경계 테스트를 먼저 끝내 1차 지적 수를 줄인다.
+  - **리뷰어 교차 분산**: 기본 리뷰어를 Codex 한 곳에 고정하지 않고 작성 도구와 다른 모델 간 교차 리뷰를 기본으로 한다.
+    - Claude Code 작성 PR → Antigravity (Gemini)
+    - Antigravity (Gemini) 작성 PR → Claude Code
+    - Codex 작성 PR → Claude Code
+    - Codex는 보안·핵심 파이프라인·네이티브 등 고위험 PR의 1차 리뷰나 한도 여유 시 선택 사용한다.
+  - **리뷰 최대 2회 상한**:
+    - 1차 본리뷰에서 확실한 문제(P1·명백한 버그·보안·데이터 손실)만 한 번에 묶어 고치고, 취향 지적은 사용자에게 선택지로 남긴다.
+    - 2차는 수정 커밋(`git show`) 회귀 확인 1회만 진행한다. 2차에서 새로 나오는 미세 P2·P3·취향 지적은 후속 목록에 남기고 draft를 해제한다(새 P1 치명 버그만 예외적으로 1회 추가).
   - 저장소가 공개라 리뷰 코멘트에도 샘플 전사, 실제 출연자 이름, 요구사항 원문을 쓰지 않는다.
   - 리뷰를 못 돌렸으면 draft로 두고 병합하지 않으며, 그 사실을 PR 설명에 쓴다.
-  - 리뷰 결과는 `gh pr comment`로 PR에 남긴다. 작성자와 리뷰어가 같은 GitHub 계정이라 정식 승인(Approve)은 못 쓴다. 코멘트 머리말에 리뷰한 도구를 적고(`## 리뷰: Codex`), 확실한 문제 / 취향 지적 / 확인한 것으로 나눈다. 수정 후 재리뷰는 새 코멘트로 남긴다.
-  - 리뷰어 도구가 안 돌면(미설치, 인증 실패, 타임아웃) `/code-review`로 대신하고, 둘 다 못 돌리면 draft로 두고 병합하지 않는다.
+  - 리뷰 결과는 `gh pr comment`로 PR에 남긴다. 작성자와 리뷰어가 같은 GitHub 계정이라 정식 승인(Approve)은 못 쓴다. 코멘트 머리말에 리뷰한 도구를 적고(예: `## 리뷰: Claude Code`, `## 리뷰: Antigravity (Gemini)`, `## 리뷰: Codex`), 확실한 문제 / 취향 지적 / 확인한 것으로 나눈다. 수정 후 재리뷰는 새 코멘트로 남긴다.
+  - 리뷰어 도구가 안 돌면(미설치, 인증 실패, 타임아웃, 한도 소진) 다른 교차 모델이나 `/code-review`로 대신하고, 모두 못 돌리면 draft로 두고 병합하지 않는다.
   - **코드를 바꾸지 않는 PR**(문서·PR 양식·CI 설정 등)은 리뷰와 `./gradlew test`를 생략할 수 있다. 이때 PR 설명에 "코드 변경 없음, 리뷰 생략"을 쓰고, `sync_agents.py --check`와 비공개 경로 확인은 그대로 한다. 코드가 한 줄이라도 바뀌면 위 리뷰 흐름을 따른다.
   - 이 절이 리뷰 흐름의 기준이다. 전역 지침에는 리뷰 규칙을 두지 않는다.
 - PR 설명에는 다음을 적는다: 맥/윈도우 중 어디서 확인했는지, 평가를 돌렸다면 수치 요약(전사 예시는 넣지 않음). 양식은 `.github/pull_request_template.md`.
@@ -173,10 +180,10 @@ PR 하나에 코드와 문서를 함께 넣는다. 문서를 다음 PR로 미루
 
 | 도구 | 맡는 일 | 맡지 않는 일 |
 |---|---|---|
-| Antigravity (Gemini) | 작업 분배, UI·검수 화면·일반 기능, 외부 연동 검증 | 파이프라인·검증기·데이터 모델을 단독으로 바꾸는 일 |
+| Antigravity (Gemini) | 작업 분배, UI·검수 화면·일반 기능, 외부 연동 검증, Claude Code PR 교차 리뷰 | 파이프라인·검증기·데이터 모델을 단독으로 바꾸는 일, 자기가 쓴 PR 리뷰 |
 | Antigravity (파트너 Claude/GPT) | 비상용. 한도가 남을 때 아주 단순한 작업(문구·포맷·단순 리팩터링 등) | 규칙에 닿는 변경 |
-| Claude Code | 핵심 구현(여러 모듈이 얽힌 로직, 동시성·보안, 고난도 디버깅) | |
-| Codex | 전담 코드 리뷰, 독립 기능 구현 | 자기가 쓴 PR 리뷰 |
+| Claude Code | 핵심 구현(여러 모듈이 얽힌 로직, 동시성·보안, 고난도 디버깅), Antigravity·Codex PR 교차 리뷰 | 자기가 쓴 PR 리뷰 |
+| Codex | 고위험 PR(보안·핵심 파이프라인·네이티브) 1차 리뷰(선택), 독립 기능 구현 | 자기가 쓴 PR 리뷰 |
 | OpenCode (선택) | 단위 테스트, 린트·타입 정리 같은 자투리 | 규칙에 닿는 변경 |
 
 - 병렬 워커는 **최대 4개**다.
