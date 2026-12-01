@@ -6,6 +6,9 @@ PR마다 `Unreleased`에 한 줄씩 추가한다. 릴리스할 때 `Unreleased`�
 ## Unreleased
 
 ### 추가
+- 앱 전역 설정(`koja.runtime.AppSettings`, `koja.ui.SettingsDialog`, D-082): `<데이터 폴더>/settings.json` 원자적 저장·로드(미지 필드 내성·손상 시 기본값 폴백), 파일 → 설정…(Ctrl/Cmd+,)에서 로컬 LLM 모델(Gemma 4 E4B 기본 / 26B 선택)·게임 용어집(`valorant` 기본 / 사용 안 함)·단계별 로컬/외부 엔진 선택 골격(외부 API는 M6 예정) 설정
+- 검수 화면 확장(`koja.ui.ReviewView`, `ReviewEdits`, `RowSplitMerge`, `HiddenSegmentsPane`, `SpeakerDialog`, `RowSplitDialog`, `ReviewCells`, `VideoPlayerPane`): D-033 숨긴 구간(`ignoredSegIds`) 접기/펼치기 패널·행 되살리기·행 숨기기, 화자 일괄 편집(이름·확정 여부 변경 시 해당 행 표시 및 `SPEAKER_UNSURE` 갱신·화자 추가), 행 종류(`LINE`·`QUESTION_KO`·`QUESTION_JA`)·화자·플래그(`SPEAKER_UNSURE`·`TEXT_UNSURE`) 개별 토글/해제·행 분리·인접 행 병합·영상 유형 수동 지정 및 단위 테스트
+- 처리 창(`koja.ui.PipelineDialog`) 5단계 구조화 LLM 연결(D-074·D-078·D-082): 설정에서 고른 `LlamaModel`과 윈도우 `llama`·`cuda` 엔진 다운로드 확인·진행률 통합, `Pipeline.run` LLM 연결 및 구조화 단계 라벨·취소/이어 하기 반영
 - 7단계 번역(D-080, D-081): `ja`가 빈 한국어 행을 8행 묶음·앞 4행 문맥·화자·용어집으로 묻고 행 id 1:1 검증·재시도·행 하나씩 대체(`koja.engine.Translator`, `TranslationPrompts`, `koja.core.TranslationValidator`), 결과 파일 `translation.json`(`StageStore.TranslationResult`). `Pipeline.run(…, llm, translator, glossaryDir, listener)`에 번역 LLM을 주면 행 뒤에 번역하고, 구조화와 같은 `Opener`면 llama-server를 이어 쓴다. `LocalEngines.llm(store, model)`, `LocalEngines.glossaryDir()`
 - 게임별 용어집(D-012, D-079): 형식·로더(`koja.core.Glossary`), 내장 `glossary/valorant.json`(공개 용어 최소판), 사용자 폴더 `<데이터 폴더>/glossary/<id>.json` 덧씌우기. 윈도우 설치 폴더가 이 폴더와 겹치면 다른 데이터 폴더를 쓴다(`AppPaths.overlaps`)
 - 5단계 구조화(D-053~D-055, D-073·D-074): `clause` 단위 분할(`koja.core.ClauseSplitter`), 1단계 영상 분석 + 24단위·3분 청크 평탄 1:1 스키마 LLM 호출·재시도·대체 청크(`koja.engine.Structurer`, `StructuringPrompts`), 결정 변환·청크 경계 재질의·`project.json` 투영(`koja.core.StructuredRows`), 절대 규칙 1·D-045 검증기(`koja.core.StructuringValidator`), 결과 파일 `rows.json`(`StageStore.RowsResult`). `Pipeline.run`에 LLM을 주면 5단계로 행을 만든다(처리 창 연결은 W3-4), `LocalEngines.llm`
