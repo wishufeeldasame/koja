@@ -144,12 +144,33 @@ final class ReviewEdits {
             return false;
         }
         Map<Integer, SttSegment> byId = segmentMap(project);
+        Map<Integer, Unit> unitById = unitMap(rowsResult);
         for (Unit u : rowsResult.units()) {
             SttSegment parent = byId.get(u.segId());
             if (parent == null) {
                 return false;
             }
             if (u.startMs() < parent.startMs() || u.endMs() > parent.endMs()) {
+                return false;
+            }
+            if (!Objects.equals(u.lang(), parent.lang())) {
+                return false;
+            }
+        }
+        Map<String, List<Integer>> unitRowSegIds = new HashMap<>(rowsResult.rows().size() * 2);
+        for (UnitRow ur : rowsResult.rows()) {
+            Set<Integer> segs = new TreeSet<>();
+            for (Integer uid : ur.unitIds()) {
+                Unit u = unitById.get(uid);
+                if (u != null) {
+                    segs.add(u.segId());
+                }
+            }
+            unitRowSegIds.put(ur.id(), List.copyOf(segs));
+        }
+        for (Row row : project.rows()) {
+            List<Integer> expectedSegs = unitRowSegIds.get(row.id());
+            if (expectedSegs != null && !expectedSegs.equals(row.segIds())) {
                 return false;
             }
         }
@@ -489,6 +510,22 @@ final class ReviewEdits {
                 return false;
             }
         }
+        // 일부 절만 무시된 구간의 행을 숨기면 복원 시 부모 구간 전체가 살아나 무시 절과 중복되므로 숨기기를 막는다(D-033·D-073).
+        if (rowsResult != null && !rowsResult.ignoredUnitIds().isEmpty()) {
+            Map<Integer, Unit> unitById = unitMap(rowsResult);
+            Set<Integer> segsWithIgnoredUnits = new HashSet<>();
+            for (Integer ignoredUnitId : rowsResult.ignoredUnitIds()) {
+                Unit u = unitById.get(ignoredUnitId);
+                if (u != null) {
+                    segsWithIgnoredUnits.add(u.segId());
+                }
+            }
+            for (Integer segId : target.segIds()) {
+                if (segsWithIgnoredUnits.contains(segId)) {
+                    return false;
+                }
+            }
+        }
         return true;
     }
 
@@ -586,7 +623,7 @@ final class ReviewEdits {
 
     /**
      * 두 행을 병합할 때 뒤 행의 복원 단위 ID(+ru<N>)를 병합 행 ID에 보존한다.
-     * 앞 행이 단일 복원 행(ruN)이면 다른 행과 합쳐졌음을 표시(+m)해 단일 복구 행으로 오인되지 않게 한다.
+     * 병합된 행은 항상 파생 ID(+m 또는 +ru<N>)를 가져 원래 rows.json의 단일 UnitRow·단독 복구 행과 구분된다.
      */
     static String mergeRowIds(String firstId, String secondId) {
         Set<Integer> firstUnits = restoredUnitIdsInRowId(firstId);
@@ -599,7 +636,7 @@ final class ReviewEdits {
                 appended = true;
             }
         }
-        if (!appended && pureRestoredUnitId(firstId) != null) {
+        if (!appended && !firstId.contains("+")) {
             sb.append("+m");
         }
         return sb.toString();
@@ -748,6 +785,10 @@ final class ReviewEdits {
         return stage != null && !"segment-1to1".equals(stage.engine());
     }
 
+    /**
+     * 본문 교정과 무관하게 행 ID·segIds로 rows.json의 원래 절(Unit)을 찾는다.
+     * 분리(_1/_2)나 병합(+m/+ruN)된 행은 원래 UnitRow ID와 달라지므로 자동으로 매칭에서 제외된다.
+     */
     static List<Unit> findMatchingUnits(Row row, RowsResult rowsResult) {
         if (rowsResult == null) {
             return List.of();
@@ -756,7 +797,7 @@ final class ReviewEdits {
         if (isPureRestoredUnitRow(row, rowsResult)) {
             Integer unitId = pureRestoredUnitId(row.id());
             Unit u = unitId == null ? null : byId.get(unitId);
-            if (u != null && List.of(u.segId()).equals(row.segIds()) && matchesUnitContent(row, List.of(u))) {
+            if (u != null && List.of(u.segId()).equals(row.segIds())) {
                 return List.of(u);
             }
             return List.of();
@@ -772,30 +813,13 @@ final class ReviewEdits {
                         segs.add(u.segId());
                     }
                 }
-                if (List.copyOf(segs).equals(row.segIds()) && matchesUnitContent(row, units)) {
+                if (List.copyOf(segs).equals(row.segIds())) {
                     return List.copyOf(units);
                 }
                 return List.of();
             }
         }
         return List.of();
-    }
-
-    /** 분리·병합으로 본문이 달라진 행은 원래 UnitRow와 1:1 대응이 깨졌으므로 절 매칭을 거부한다. */
-    private static boolean matchesUnitContent(Row row, List<Unit> units) {
-        if (units.isEmpty()) {
-            return false;
-        }
-        if (row.kind() == RowKind.QUESTION_JA) {
-            String unitJa = units.stream()
-                    .map(Unit::text)
-                    .filter(Objects::nonNull)
-                    .map(String::trim)
-                    .filter(s -> !s.isEmpty())
-                    .collect(Collectors.joining(" "));
-            return RowSplitMerge.compactEquals(row.ja(), unitJa);
-        }
-        return RowSplitMerge.compactEquals(row.ko(), joinUnitKo(units));
     }
 
     private static Map<Integer, Unit> unitMap(RowsResult rowsResult) {

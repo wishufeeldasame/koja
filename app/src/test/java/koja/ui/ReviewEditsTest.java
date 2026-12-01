@@ -136,6 +136,9 @@ class ReviewEditsTest {
         assertEquals(5_400L, hidden.get(0).displayStartMs());
         assertEquals("반갑습니다.", hidden.get(0).text());
 
+        // 일부 절만 무시된 구간의 표시 행(r2)은 숨기면 복원 시 무시 절과 중복되므로 숨기기를 막는다.
+        assertFalse(ReviewEdits.canHideRow(base, 1, rowsResult));
+
         Project restored = ReviewEdits.restoreHiddenItem(base, hidden.get(0), rowsResult);
         assertEquals(4, restored.rows().size());
         Row added = restored.rows().get(2);
@@ -167,8 +170,10 @@ class ReviewEditsTest {
         assertEquals(1, ReviewEdits.hiddenItems(mergedRuFirst, rowsResult).size());
         assertTrue(ReviewEdits.willLoseEditsOnHide(mergedRuFirst, 0, rowsResult));
 
-        // 복원한 ru2 행을 둘로 분리하면 뒤 행(ru2_2)도 같은 복원 단위 토큰을 가지므로 앞 행(ru2)의 단독 숨기기를 막는다.
+        // 복원한 ru2 행을 둘로 분리하면 ru2_1·ru2_2가 되어 단독 복구 행으로 취급되지 않고 숨기기를 막는다.
         Project splitRestored = RowSplitMerge.splitRow(restored, 2, 0, "반갑", "습니다.", null, null, rowsResult);
+        assertEquals("ru2_1", splitRestored.rows().get(2).id());
+        assertEquals("ru2_2", splitRestored.rows().get(3).id());
         assertFalse(ReviewEdits.canHideRow(splitRestored, 2, rowsResult));
     }
 
@@ -407,8 +412,17 @@ class ReviewEditsTest {
         assertEquals("", a1AsQuestionJa.ja());
         assertEquals(List.of(Flag.TEXT_UNSURE), a1AsQuestionJa.flags());
 
-        // 분리된 QUESTION_JA 앞 행(ID q1 유지, 본문 축소)과 뒤 행(q1_2) 모두 원래 절 전체를 다시 채우지 않고 startMs=null로 둔다.
+        // q1 일본어 오타를 교정한 뒤 LINE으로 바꿔도 원래 UnitRow(q1) 연결이 유지돼 시각·화자를 그대로 복원한다.
+        Project editedJaQuestion = ReviewEdits.setRowJa(project, 0, "質問ですよ");
+        Row editedQ1AsLine = ReviewEdits.setRowKind(editedJaQuestion, 0, RowKind.LINE, rowsResult).rows().get(0);
+        assertEquals(1_100L, editedQ1AsLine.startMs());
+        assertEquals("S1", editedQ1AsLine.speakerId());
+        assertEquals(List.of(Flag.TEXT_UNSURE), editedQ1AsLine.flags());
+
+        // 분리된 QUESTION_JA 앞 행(q1_1)과 뒤 행(q1_2) 모두 파생 ID라 원래 절 전체를 채우지 않고 startMs=null로 둔다.
         Project splitQuestion = RowSplitMerge.splitRow(project, 0, 0, null, null, "質問", "です", rowsResult);
+        assertEquals("q1_1", splitQuestion.rows().get(0).id());
+        assertEquals("q1_2", splitQuestion.rows().get(1).id());
         Row splitFirstConverted = ReviewEdits.setRowKind(splitQuestion, 0, RowKind.LINE, rowsResult).rows().get(0);
         assertNull(splitFirstConverted.startMs());
         assertNull(splitFirstConverted.speakerId());
@@ -513,6 +527,52 @@ class ReviewEditsTest {
         assertEquals(1_000L, split.rows().get(0).startMs());
         // 숨긴 중간 절(2_400ms)을 건너뛰고 실제 뒤 발언(2_800ms)을 골라야 한다.
         assertEquals(2_800L, split.rows().get(1).startMs());
+    }
+
+    @Test
+    void singleWordRowSplitDoesNotBorrowNextRowWordTimestampAndRespectsSurrogatePairs() {
+        SttSegment seg = new SttSegment(1, 1_000, 3_000, "안녕 하세요", "ko", "S1",
+                List.of(new Word(1_000, 1_500, "안녕"), new Word(2_000, 2_800, "하세요")), null);
+        Unit u1 = new Unit(1, 1, 1_000, 1_500, "ko", "S1", "안녕", List.of(new Word(1_000, 1_500, "안녕")), null);
+        Unit u2 = new Unit(2, 1, 2_000, 2_800, "ko", "S1", "하세요", List.of(new Word(2_000, 2_800, "하세요")), null);
+        RowsResult rowsResult = new RowsResult(
+                StageStore.CURRENT_VERSION,
+                "llama-server/gemma-4-e4b",
+                VideoType.FREE,
+                Map.of("S1", SpeakerRole.INTERVIEWEE),
+                List.of(u1, u2),
+                List.of(
+                        new UnitRow("r1", RowKind.LINE, List.of(1), List.of()),
+                        new UnitRow("r2", RowKind.LINE, List.of(2), List.of())),
+                List.of());
+        Project project = new Project(
+                Project.CURRENT_VERSION,
+                new Project.Source("a.mp4", 4_000),
+                new Project.Meta("t", "", List.of()),
+                VideoType.FREE,
+                List.of(new Speaker("S1", "선수A", true)),
+                List.of(seg),
+                List.of(
+                        new Row("r1", RowKind.LINE, 1_000L, "S1", "안녕", null, List.of(1), List.of()),
+                        new Row("r2", RowKind.LINE, 2_000L, "S1", "하세요", null, List.of(1), List.of()),
+                        new Row("q_sur", RowKind.QUESTION_JA, null, null, null, "\uD842\uDFB7野家", List.of(), List.of()),
+                        new Row("q_one", RowKind.QUESTION_JA, null, null, null, "\uD842\uDFB7", List.of(), List.of())),
+                List.of(), "valorant",
+                Map.of(Pipeline.ROWS, new Project.Stage("llama-server/gemma-4-e4b", true)));
+
+        // 1단어 행 r1을 나눠도 다른 행 r2의 2_000ms를 빌려 오지 않고 r1의 1_000ms를 유지한다.
+        Project splitOneWord = RowSplitMerge.splitRow(project, 0, 0, "안", "녕", null, null, rowsResult);
+        assertEquals(1_000L, splitOneWord.rows().get(1).startMs());
+
+        // UTF-16 서로게이트 쌍(𠮷) 중간을 자르지 않는다.
+        SplitPlan surPlan = RowSplitMerge.defaultSplitPlan(project, 2, rowsResult);
+        assertFalse(Character.isHighSurrogate(surPlan.firstJa().charAt(surPlan.firstJa().length() - 1)));
+        assertFalse(Character.isLowSurrogate(surPlan.secondJa().charAt(0)));
+        assertEquals("\uD842\uDFB7野家", surPlan.firstJa() + surPlan.secondJa());
+
+        SplitPlan oneCharPlan = RowSplitMerge.defaultSplitPlan(project, 3, rowsResult);
+        assertEquals("\uD842\uDFB7", oneCharPlan.firstJa());
+        assertEquals("", oneCharPlan.secondJa());
     }
 
     @Test
@@ -631,6 +691,17 @@ class ReviewEditsTest {
         assertEquals("다음 질문입니다", exact.secondKo());
         assertEquals(11_100L, exact.secondStartMs());
 
+        // 띄어쓰기만 교정한 복수 구간 행을 나눌 때는 교정한 띄어쓰기를 보존한다.
+        Row spacingEdited = new Row("r_space", RowKind.LINE, 4_150L, "S1", "안녕하세요. 반갑습니다. 다음질문입니다", null,
+                List.of(2, 4), List.of());
+        Project withSpacing = new Project(
+                base.version(), base.source(), base.meta(), base.videoType(), base.speakers(), base.sttSegments(),
+                List.of(spacingEdited), List.of(1, 3), base.glossary(), base.stages());
+        SplitPlan preservedSpacing = RowSplitMerge.splitPlanAtSegment(withSpacing, 0, 1);
+        assertFalse(preservedSpacing.textPreservedFromRow());
+        assertEquals("안녕하세요. 반갑습니다.", preservedSpacing.firstKo());
+        assertEquals("다음질문입니다", preservedSpacing.secondKo());
+
         // 사용자가 교정했거나 일부 절이 제외된 행은 부모 구간 전체로 덮지 않고 현재 행 텍스트를 보존한다.
         Row edited = new Row("r_edited", RowKind.LINE, 4_150L, "S1", "교정한 앞 문장. 교정한 뒤 문장.", null,
                 List.of(2, 4), List.of());
@@ -656,7 +727,7 @@ class ReviewEditsTest {
 
         assertEquals(2, merged.rows().size());
         Row combined = merged.rows().get(1);
-        assertEquals("r2", combined.id());
+        assertEquals("r2+m", combined.id());
         assertEquals(RowKind.LINE, combined.kind());
         assertEquals(4_150L, combined.startMs());
         assertEquals("S1", combined.speakerId());
@@ -680,6 +751,7 @@ class ReviewEditsTest {
         Project merged = RowSplitMerge.mergeRows(twoQuestions, 0);
         assertEquals(1, merged.rows().size());
         Row q = merged.rows().get(0);
+        assertEquals("q1+m", q.id());
         assertEquals(RowKind.QUESTION_JA, q.kind());
         assertNull(q.startMs());
         assertNull(q.speakerId());

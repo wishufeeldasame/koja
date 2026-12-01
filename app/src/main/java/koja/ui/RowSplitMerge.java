@@ -83,7 +83,9 @@ final class RowSplitMerge {
                     : ReviewEdits.joinSegmentText(project, secondSegIds);
             String fullJa = joinOptionalText(leftJa, rightJa);
             if (!ReviewEdits.isBlank(fullJa) && compactEquals(fullJa, row.ja())) {
-                return new SplitPlan(segSplitIndex, null, null, leftJa, rightJa, null, false);
+                // STT 원문은 경계 글자 수 계산에만 쓰고 실제 텍스트는 교정한 띄어쓰기를 유지한 현재 행에서 자른다.
+                String[] sliced = sliceAfterCompactChars(row.ja(), compactLength(leftJa));
+                return new SplitPlan(segSplitIndex, null, null, sliced[0], sliced[1], null, false);
             }
             double ratio = splitRatio(leftJa, rightJa, segSplitIndex, row.segIds().size());
             String[] parts = splitTextNear(row.ja(), ratio);
@@ -100,8 +102,9 @@ final class RowSplitMerge {
         String firstKo;
         String secondKo;
         if (exactMatch) {
-            firstKo = leftKo;
-            secondKo = rightKo;
+            String[] sliced = sliceAfterCompactChars(row.ko(), compactLength(leftKo));
+            firstKo = sliced[0];
+            secondKo = sliced[1];
         } else {
             double ratio = splitRatio(leftKo, rightKo, segSplitIndex, row.segIds().size());
             String[] parts = splitTextNear(row.ko(), ratio);
@@ -161,8 +164,13 @@ final class RowSplitMerge {
         if (questionJa && ReviewEdits.isBlank(ja1) && ReviewEdits.isBlank(ja2)) {
             throw new IllegalArgumentException("분리할 일본어 질문 내용이 비어 있습니다");
         }
-        Row first = new Row(row.id(), row.kind(), row.startMs(), row.speakerId(), ko1, ja1, firstSegIds, row.flags());
-        String secondId = ReviewEdits.nextRowId(project.rows(), row.id());
+        // 분리된 두 행 모두 원래 rows.json의 단일 UnitRow ID와 구분되는 파생 ID(_1, _2)를 부여한다.
+        String firstId = ReviewEdits.nextRowId(project.rows(), row.id() + "_1");
+        Row first = new Row(firstId, row.kind(), row.startMs(), row.speakerId(), ko1, ja1, firstSegIds, row.flags());
+        List<Row> withFirst = new ArrayList<>(project.rows().size() + 1);
+        withFirst.addAll(project.rows());
+        withFirst.add(first);
+        String secondId = ReviewEdits.nextRowId(withFirst, row.id() + "_2");
         Row second = new Row(secondId, row.kind(), secondStart, row.speakerId(), ko2, ja2, secondSegIds, row.flags());
 
         List<Row> nextRows = new ArrayList<>(project.rows().size() + 1);
@@ -356,8 +364,8 @@ final class RowSplitMerge {
     }
 
     /**
-     * 단일 구간에서 현재 행 시작 시각(rowStartMs)에 해당하는 단어부터 앞쪽 텍스트 글자 수를 세어 뒤쪽 첫 단어 시각을 찾는다.
-     * rows.json의 비무시 절 단어만 후보로 쓰고, 뒤쪽 텍스트(secondKo)와 일치하는 첫 단어를 우선 찾아 숨긴 절 시각을 건너뛴다(D-040).
+     * 단일 구간에서 선택한 행에 속한 단어 범위 안에서 앞쪽 텍스트 글자 수를 세어 뒤쪽 첫 단어 시각을 찾는다.
+     * 같은 부모 구간을 쓰는 다른 행의 단어나 무시된 절의 시각으로 넘어가지 않는다(D-040·절대 규칙 1).
      */
     private static Long wordStartAfterPrefix(
             SttSegment seg, Row row, String firstKo, String secondKo, RowsResult rowsResult) {
@@ -365,7 +373,7 @@ final class RowSplitMerge {
         if (ReviewEdits.isBlank(firstKo)) {
             return rowStartMs;
         }
-        List<Word> words = eligibleSecondWords(seg, row, rowsResult);
+        List<Word> words = singleRowCandidateWords(seg, row, rowsResult);
         if (words.size() < 2) {
             return rowStartMs;
         }
@@ -398,6 +406,32 @@ final class RowSplitMerge {
             }
         }
         return rowStartMs;
+    }
+
+    /** 단일 구간 행 분리 시 선택 행에 속한 절의 단어만 반환해 같은 구간의 다른 행 단어가 섞이지 않게 한다. */
+    private static List<Word> singleRowCandidateWords(SttSegment seg, Row row, RowsResult rowsResult) {
+        if (rowsResult != null) {
+            List<Unit> ownUnits = ReviewEdits.findMatchingUnits(row, rowsResult);
+            if (!ownUnits.isEmpty()) {
+                List<Word> words = new ArrayList<>();
+                for (Unit u : ownUnits) {
+                    List<Word> ws = "ko".equals(u.lang()) || u.ko() == null ? u.words() : u.ko().words();
+                    if (ws != null && !ws.isEmpty()) {
+                        words.addAll(ws);
+                    } else {
+                        String text = "ko".equals(u.lang()) ? u.text() : u.ko() == null ? "" : u.ko().text();
+                        words.add(new Word(u.startMs(), u.endMs(), text == null ? "" : text));
+                    }
+                }
+                return words;
+            }
+            // rows.json에서 같은 구간이 여러 절로 나뉘어 있는데 선택 행의 절 대응을 모르면 다른 행의 단어를 빌려 오지 않는다.
+            long unitsInSeg = rowsResult.units().stream().filter(u -> u.segId() == seg.id()).count();
+            if (unitsInSeg > 1) {
+                return List.of();
+            }
+        }
+        return ReviewEdits.koWords(seg);
     }
 
     private static double splitRatio(String left, String right, int segSplitIndex, int segCount) {
@@ -440,12 +474,37 @@ final class RowSplitMerge {
         return count;
     }
 
+    /** 공백 제외 nonWsCount 글자가 끝나는 위치에서 원본 텍스트를 둘로 나눠 기존 띄어쓰기 교정을 보존한다. */
+    private static String[] sliceAfterCompactChars(String raw, int nonWsCount) {
+        if (raw == null || raw.isBlank()) {
+            return new String[] { "", "" };
+        }
+        String text = raw.trim();
+        if (nonWsCount <= 0) {
+            return new String[] { "", text };
+        }
+        int seen = 0;
+        int i = 0;
+        while (i < text.length()) {
+            int cp = text.codePointAt(i);
+            int next = i + Character.charCount(cp);
+            if (!Character.isWhitespace(cp)) {
+                seen++;
+                if (seen >= nonWsCount) {
+                    return new String[] { text.substring(0, next).trim(), text.substring(next).trim() };
+                }
+            }
+            i = next;
+        }
+        return new String[] { text, "" };
+    }
+
     private static String[] splitTextNear(String raw, double ratio) {
         if (raw == null || raw.isBlank()) {
             return new String[] { "", "" };
         }
         String text = raw.trim();
-        if (text.length() < 2) {
+        if (text.codePointCount(0, text.length()) < 2) {
             return new String[] { text, "" };
         }
         int target = Math.max(1, Math.min(text.length() - 1, (int) Math.round(text.length() * ratio)));
@@ -470,8 +529,22 @@ final class RowSplitMerge {
                 bestSpaceDist = Math.abs(i - target);
             }
         }
-        int cut = bestSpace > 0 ? bestSpace : target;
+        int cut = bestSpace > 0 ? bestSpace : snapToCodePointBoundary(text, target);
         return new String[] { text.substring(0, cut).trim(), text.substring(cut).trim() };
+    }
+
+    /** UTF-16 서로게이트 쌍 중간을 자르지 않도록 유효한 유니코드 코드포인트 경계로 맞춘다. */
+    private static int snapToCodePointBoundary(String text, int index) {
+        if (index <= 0 || index >= text.length()) {
+            return index;
+        }
+        if (!Character.isLowSurrogate(text.charAt(index))) {
+            return index;
+        }
+        if (index + 1 < text.length()) {
+            return index + 1;
+        }
+        return index - 1;
     }
 
     private static String joinOptionalText(String first, String second) {
