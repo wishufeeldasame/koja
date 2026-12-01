@@ -47,8 +47,11 @@ public final class TranslationValidator {
         List<String> got = new ArrayList<>();
         List<String> ja = new ArrayList<>();
         for (JsonNode n : items) {
-            // 문자열이 아닌 id(숫자 등)는 JSON 표기 그대로 두어 "요청에 없는 id"로 알린다.
-            got.add(n.path("id").isString() ? n.path("id").asString() : n.path("id").toString());
+            // 숫자 1을 문자열 "1"로 바꿔 받아들이지 않는다.
+            if (!n.path("id").isString()) {
+                return fail("id는 문자열이어야 합니다: " + n.path("id"));
+            }
+            got.add(n.path("id").asString());
             ja.add(n.path("ja").isString() ? n.path("ja").asString().strip() : "");
         }
         if (!got.equals(ids)) {

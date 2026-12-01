@@ -42,7 +42,7 @@ final class TranslationPrompts {
         StringBuilder ko = new StringBuilder();
         for (int i : batch) {
             Row r = rows.get(i);
-            src.append('[').append(r.id()).append("] (").append(label(r, names)).append(") ").append(r.ko()).append('\n');
+            src.append('[').append(r.id()).append("] ").append(label(r, names)).append(r.ko()).append('\n');
             ko.append(r.ko()).append('\n');
         }
         // 행 id·화자 이름이 용어로 잘못 걸리지 않게 원문만 본다.
@@ -60,7 +60,7 @@ final class TranslationPrompts {
                 if (r.kind() == RowKind.QUESTION_JA) {
                     user.append('[').append(r.id()).append("] (質問) ").append(nz(r.ja())).append('\n');
                 } else {
-                    user.append('[').append(r.id()).append("] (").append(label(r, names)).append(") ").append(nz(r.ko()))
+                    user.append('[').append(r.id()).append("] ").append(label(r, names)).append(nz(r.ko()))
                             .append("\n→ ").append(r.ja() == null ? "(未翻訳)" : r.ja()).append('\n');
                 }
             }
@@ -97,11 +97,12 @@ final class TranslationPrompts {
     }
 
     // 미확정 화자는 "화자 미확인 N" 같은 자리표시라 이름처럼 번역하지 않게 id만 보인다.
+    // 화자를 모르면 라벨을 뺀다. "(?)"를 붙이면 번역이 가나 없이 나오는 행이 늘었다(eval 2026-12-01).
     private static String label(Row r, Map<String, String> names) {
         if (r.speakerId() == null) {
-            return "?";
+            return "";
         }
-        return names.getOrDefault(r.speakerId(), r.speakerId());
+        return "(" + names.getOrDefault(r.speakerId(), r.speakerId()) + ") ";
     }
 
     private static Map<String, String> names(List<Speaker> speakers) {
