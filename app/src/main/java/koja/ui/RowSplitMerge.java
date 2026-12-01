@@ -41,7 +41,7 @@ final class RowSplitMerge {
         }
         String[] koParts = splitTextNear(row.ko(), 0.5);
         String[] jaParts = ReviewEdits.isBlank(row.ja()) ? new String[] { row.ja(), null } : splitTextNear(row.ja(), 0.5);
-        Long secondStart = estimateSecondStartMs(project, row, 0, koParts[0]);
+        Long secondStart = estimateSecondStartMs(project, row, 0, koParts[0], koParts[1]);
         return new SplitPlan(0, koParts[0], koParts[1], jaParts[0], jaParts[1], secondStart, false);
     }
 
@@ -89,7 +89,7 @@ final class RowSplitMerge {
         }
         double jaRatio = splitRatio(firstKo, secondKo, segSplitIndex, row.segIds().size());
         String[] jaParts = ReviewEdits.isBlank(row.ja()) ? new String[] { row.ja(), null } : splitTextNear(row.ja(), jaRatio);
-        Long secondStart = secondSegs.isEmpty() ? row.startMs() : ReviewEdits.firstKoStartMs(secondSegs);
+        Long secondStart = estimateSecondStartMs(project, row, segSplitIndex, firstKo, secondKo);
         return new SplitPlan(segSplitIndex, firstKo, secondKo, jaParts[0], jaParts[1], secondStart, !exactMatch);
     }
 
@@ -120,7 +120,7 @@ final class RowSplitMerge {
             secondSegIds = row.segIds();
         }
         boolean questionJa = row.kind() == RowKind.QUESTION_JA;
-        Long secondStart = questionJa ? null : estimateSecondStartMs(project, row, segSplitIndex, firstKo);
+        Long secondStart = questionJa ? null : estimateSecondStartMs(project, row, segSplitIndex, firstKo, secondKo);
         String ko1 = questionJa ? null : (firstKo == null ? "" : firstKo.trim());
         String ko2 = questionJa ? null : (secondKo == null ? "" : secondKo.trim());
         String ja1 = normalizeOptionalText(firstJa, row.ja() == null);
@@ -195,11 +195,16 @@ final class RowSplitMerge {
                 project.ignoredSegIds());
     }
 
-    static Long estimateSecondStartMs(Project project, Row row, int segSplitIndex, String firstKo) {
+    static Long estimateSecondStartMs(
+            Project project, Row row, int segSplitIndex, String firstKo, String secondKo) {
         if (row.segIds().size() >= 2 && segSplitIndex > 0 && segSplitIndex < row.segIds().size()) {
             List<SttSegment> secondSegs = ReviewEdits.lookupSegments(
                     project, row.segIds().subList(segSplitIndex, row.segIds().size()));
-            return secondSegs.isEmpty() ? row.startMs() : ReviewEdits.firstKoStartMs(secondSegs);
+            if (secondSegs.isEmpty()) {
+                return row.startMs();
+            }
+            Long matched = wordStartMatchingPrefix(secondSegs.getFirst(), secondKo);
+            return matched != null ? matched : ReviewEdits.firstKoStartMs(secondSegs);
         }
         if (row.segIds().size() == 1) {
             SttSegment seg = ReviewEdits.segmentMap(project).get(row.segIds().getFirst());
@@ -208,6 +213,40 @@ final class RowSplitMerge {
             }
         }
         return row.startMs();
+    }
+
+    /**
+     * 뒤 행의 텍스트(secondKo)가 뒤 첫 STT 구간의 중간 절부터 시작할 때 실제 첫 단어 시각을 찾는다(D-040).
+     * 구간 앞부분에 무시된 절이 있어도 제외된 절의 시각 대신 실제 시작 단어 시각을 돌려준다.
+     */
+    private static Long wordStartMatchingPrefix(SttSegment seg, String secondKo) {
+        String target = compactString(secondKo);
+        if (target.isEmpty()) {
+            return null;
+        }
+        List<Word> words = ReviewEdits.koWords(seg);
+        if (words.isEmpty()) {
+            return null;
+        }
+        for (int i = 0; i < words.size(); i++) {
+            StringBuilder candidate = new StringBuilder();
+            for (int j = i; j < words.size(); j++) {
+                candidate.append(compactString(words.get(j).text()));
+                if (candidate.length() >= target.length()) {
+                    if (candidate.substring(0, target.length()).equals(target)) {
+                        return words.get(i).startMs();
+                    }
+                    break;
+                }
+                if (!target.startsWith(candidate.toString())) {
+                    break;
+                }
+            }
+            if (!candidate.isEmpty() && target.startsWith(candidate.toString())) {
+                return words.get(i).startMs();
+            }
+        }
+        return null;
     }
 
     /**

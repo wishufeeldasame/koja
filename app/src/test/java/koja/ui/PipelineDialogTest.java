@@ -2,10 +2,14 @@ package koja.ui;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -111,6 +115,22 @@ class PipelineDialogTest {
                     () -> PipelineDialog.openLlm(store, LlamaModel.GEMMA_4_E4B).open());
             assertTrue(ex.getMessage().contains("LLM 모델 파일이 없습니다"), ex.getMessage());
         }
+    }
+
+    @Test
+    void detectsCorruptedRowsJsonForRecovery() throws IOException {
+        Path projectFile = tmp.resolve(ProjectFiles.PROJECT);
+        Path rowsFile = tmp.resolve(ProjectFiles.ROWS);
+        Project structured = new Project(
+                Project.CURRENT_VERSION,
+                new Project.Source("a.mp4", 1_000),
+                new Project.Meta("t", "", List.of()),
+                null, List.of(), List.of(), List.of(), List.of(), null,
+                Map.of(Pipeline.ROWS, new Project.Stage("llama-server/gemma-4-e4b", true)));
+
+        assertNull(PipelineDialog.unreadableRowsError(projectFile, structured));
+        Files.writeString(rowsFile, "{corrupt", StandardCharsets.UTF_8);
+        assertNotNull(PipelineDialog.unreadableRowsError(projectFile, structured));
     }
 
     @Test

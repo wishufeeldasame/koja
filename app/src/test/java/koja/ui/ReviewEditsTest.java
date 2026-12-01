@@ -2,10 +2,15 @@ package koja.ui;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import koja.core.Project;
@@ -17,16 +22,22 @@ import koja.core.Project.Speaker;
 import koja.core.Project.SttSegment;
 import koja.core.Project.VideoType;
 import koja.core.Project.Word;
+import koja.core.ProjectFiles;
 import koja.core.StageStore;
 import koja.core.StageStore.RowsResult;
 import koja.core.StageStore.SpeakerRole;
 import koja.core.StageStore.Unit;
 import koja.core.StageStore.UnitRow;
+import koja.engine.Pipeline;
 import koja.ui.ReviewEdits.HiddenItem;
+import koja.ui.ReviewEdits.RowsLoadResult;
 import koja.ui.RowSplitMerge.SplitPlan;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class ReviewEditsTest {
+    @TempDir
+    Path tmp;
 
     private static Project sampleProject() {
         List<Speaker> speakers = List.of(
@@ -145,6 +156,16 @@ class ReviewEditsTest {
         Project mergedWithRestored = RowSplitMerge.mergeRows(restored, 1);
         assertEquals("r2+ru2", mergedWithRestored.rows().get(1).id());
         assertEquals(1, ReviewEdits.hiddenItems(mergedWithRestored, rowsResult).size());
+
+        // 반대로 복원한 ru2가 앞 행이고 뒤 행과 병합돼도 ID가 ru2+m으로 바뀌어 단일 복구 행으로 오인되지 않는다.
+        Project ruFirst = new Project(
+                base.version(), base.source(), base.meta(), base.videoType(), base.speakers(), base.sttSegments(),
+                List.of(restored.rows().get(2), base.rows().get(1), base.rows().get(2)),
+                base.ignoredSegIds(), base.glossary(), base.stages());
+        Project mergedRuFirst = RowSplitMerge.mergeRows(ruFirst, 0);
+        assertEquals("ru2+m", mergedRuFirst.rows().get(0).id());
+        assertEquals(1, ReviewEdits.hiddenItems(mergedRuFirst, rowsResult).size());
+        assertTrue(ReviewEdits.willLoseEditsOnHide(mergedRuFirst, 0, rowsResult));
     }
 
     @Test
@@ -183,9 +204,12 @@ class ReviewEditsTest {
         assertEquals(2, hiddenConfirmed.rows().size());
         assertEquals(List.of(2, 3), hiddenConfirmed.ignoredSegIds());
 
-        // STT 원문 그대로인 미편집 행은 확인 없이 바로 숨길 수 있다.
+        // STT 원문 그대로인 미편집 행은 확인 없이 바로 숨길 수 있지만, 플래그만 바꿔도 손실 확인이 필요하다.
         Project uneditedRowProject = ReviewEdits.restoreIgnoredSegment(base, 3);
         assertFalse(ReviewEdits.willLoseEditsOnHide(uneditedRowProject, 2, null));
+        Project flagEdited = ReviewEdits.toggleFlag(uneditedRowProject, 2, Flag.TEXT_UNSURE);
+        assertTrue(ReviewEdits.willLoseEditsOnHide(flagEdited, 2, null));
+        assertThrows(IllegalStateException.class, () -> ReviewEdits.hideRow(flagEdited, 2));
         Project hiddenLossless = ReviewEdits.hideRow(uneditedRowProject, 2);
         assertEquals(List.of(3), hiddenLossless.ignoredSegIds());
 
@@ -249,8 +273,12 @@ class ReviewEditsTest {
         assertEquals(4_150L, qko.rows().get(1).startMs());
         assertEquals("S1", qko.rows().get(1).speakerId());
 
+        // 한국어·화자·시각이 있는 행을 QUESTION_JA로 바꿀 때는 확인(allowDiscardFields=true)이 필요하다.
+        assertTrue(ReviewEdits.willLoseFieldsOnKindChange(base, 2, RowKind.QUESTION_JA));
+        assertThrows(IllegalStateException.class, () -> ReviewEdits.setRowKind(base, 2, RowKind.QUESTION_JA));
+
         // ja가 비어 있는 한국어 행(segId=4, lang=ko) → QUESTION_JA: 한국어 STT를 ja에 복사하지 않고 빈 칸 + TEXT_UNSURE
-        Project qjaFromKo = ReviewEdits.setRowKind(base, 2, RowKind.QUESTION_JA);
+        Project qjaFromKo = ReviewEdits.setRowKind(base, 2, RowKind.QUESTION_JA, null, true);
         Row changed = qjaFromKo.rows().get(2);
         assertEquals(RowKind.QUESTION_JA, changed.kind());
         assertNull(changed.startMs());
@@ -264,7 +292,7 @@ class ReviewEditsTest {
                 base.version(), base.source(), base.meta(), base.videoType(), base.speakers(), base.sttSegments(),
                 List.of(new Row("r1_ko", RowKind.LINE, 1_200L, "S1", "첫 답변입니다", null, List.of(1), List.of())),
                 List.of(), base.glossary(), base.stages());
-        Row qjaFromJa = ReviewEdits.setRowKind(lineWithJaSeg, 0, RowKind.QUESTION_JA).rows().get(0);
+        Row qjaFromJa = ReviewEdits.setRowKind(lineWithJaSeg, 0, RowKind.QUESTION_JA, null, true).rows().get(0);
         assertEquals("질문입니다", qjaFromJa.ja());
         assertEquals(List.of(), qjaFromJa.flags());
 
@@ -319,10 +347,94 @@ class ReviewEditsTest {
         assertEquals(List.of(Flag.TEXT_UNSURE), q1AsLine.flags());
 
         // a1(unit 2만 속함, lang=ko)을 QUESTION_JA로 바꾸면 unit 1의 일본어 질문("質問です")을 복사하지 않는다.
-        Row a1AsQuestionJa = ReviewEdits.setRowKind(project, 1, RowKind.QUESTION_JA, rowsResult).rows().get(1);
+        Row a1AsQuestionJa = ReviewEdits.setRowKind(project, 1, RowKind.QUESTION_JA, rowsResult, true).rows().get(1);
         assertEquals(RowKind.QUESTION_JA, a1AsQuestionJa.kind());
         assertEquals("", a1AsQuestionJa.ja());
         assertEquals(List.of(Flag.TEXT_UNSURE), a1AsQuestionJa.flags());
+
+        // 분리되어 rows.json 대응을 잃은 QUESTION_JA 뒤 행을 LINE으로 바꿀 때 0초를 지어내지 않고 startMs=null로 둔다.
+        Project splitQuestion = RowSplitMerge.splitRow(project, 0, 0, null, null, "質問", "です");
+        Row unmatchedConverted = ReviewEdits.setRowKind(splitQuestion, 1, RowKind.LINE, rowsResult).rows().get(1);
+        assertNull(unmatchedConverted.startMs());
+        assertNull(unmatchedConverted.speakerId());
+        assertEquals(List.of(Flag.SPEAKER_UNSURE, Flag.TEXT_UNSURE), unmatchedConverted.flags());
+    }
+
+    @Test
+    void splitsMergedRowFindingActualFirstWordWhenSecondSegmentStartsMidClause() {
+        SttSegment seg1 = new SttSegment(1, 1_000, 3_000, "앞 답변", "ko", "S1",
+                List.of(new Word(1_000, 2_000, "앞"), new Word(2_000, 3_000, "답변")), null);
+        // 구간 2의 앞 절(5_000ms)은 무시되고 뒤 절(7_200ms)만 행에 들어간 뒤 seg1과 병합된 상태
+        SttSegment seg2 = new SttSegment(2, 5_000, 9_500, "통역입니다 실제 답변", "ko", "S1",
+                List.of(new Word(5_000, 6_500, "통역입니다"), new Word(7_200, 8_200, "실제"), new Word(8_300, 9_400, "답변")),
+                null);
+        Row merged = new Row("r1", RowKind.LINE, 1_000L, "S1", "앞 답변 실제 답변", null, List.of(1, 2), List.of());
+        Project project = new Project(
+                Project.CURRENT_VERSION,
+                new Project.Source("a.mp4", 10_000),
+                new Project.Meta("t", "", List.of()),
+                VideoType.INTERVIEW_JA,
+                List.of(new Speaker("S1", "선수A", true)),
+                List.of(seg1, seg2),
+                List.of(merged),
+                List.of(), "valorant", Map.of());
+
+        Project split = RowSplitMerge.splitRow(project, 0, 1, "앞 답변", "실제 답변", null, null);
+        assertEquals(1_000L, split.rows().get(0).startMs());
+        assertEquals(7_200L, split.rows().get(1).startMs());
+    }
+
+    @Test
+    void validatesRowsJsonBindingForBackupMismatchAndCorruption() throws IOException {
+        Unit u1 = new Unit(1, 1, 1_000, 3_000, "ko", "S1", "안녕", List.of(new Word(1_000, 2_500, "안녕")), null);
+        RowsResult validRows = new RowsResult(
+                StageStore.CURRENT_VERSION,
+                "llama-server/gemma-4-e4b",
+                VideoType.FREE,
+                Map.of("S1", SpeakerRole.INTERVIEWEE),
+                List.of(u1),
+                List.of(new UnitRow("r1", RowKind.LINE, List.of(1), List.of())),
+                List.of());
+        Project project = new Project(
+                Project.CURRENT_VERSION,
+                new Project.Source("a.mp4", 5_000),
+                new Project.Meta("t", "", List.of()),
+                VideoType.FREE,
+                List.of(new Speaker("S1", "선수A", true)),
+                List.of(new SttSegment(1, 1_000, 3_000, "안녕", "ko", "S1")),
+                List.of(new Row("r1", RowKind.LINE, 1_000L, "S1", "안녕", null, List.of(1), List.of())),
+                List.of(), "valorant",
+                Map.of(Pipeline.ROWS, new Project.Stage("llama-server/gemma-4-e4b", true)));
+
+        Path projectFile = tmp.resolve(ProjectFiles.PROJECT);
+        Path backupFile = tmp.resolve("project-backup.json");
+        Path rowsFile = tmp.resolve(ProjectFiles.ROWS);
+        StageStore.saveRows(validRows, rowsFile);
+
+        // 같은 폴더의 백업 json에는 현재 rows.json을 연결하지 않는다.
+        RowsLoadResult backupLoad = ReviewEdits.loadRowsResult(backupFile, project);
+        assertNull(backupLoad.rows());
+        assertFalse(backupLoad.hasWarning());
+
+        // 일치하는 project.json은 정상 연결된다.
+        RowsLoadResult validLoad = ReviewEdits.loadRowsResult(projectFile, project);
+        assertNotNull(validLoad.rows());
+        assertFalse(validLoad.hasWarning());
+
+        // 다른 엔진의 project.json이면 연결을 비활성화하고 경고한다.
+        Project otherEngine = new Project(
+                project.version(), project.source(), project.meta(), project.videoType(), project.speakers(),
+                project.sttSegments(), project.rows(), project.ignoredSegIds(), project.glossary(),
+                Map.of(Pipeline.ROWS, new Project.Stage("llama-server/gemma-4-26b-a4b", true)));
+        RowsLoadResult mismatchLoad = ReviewEdits.loadRowsResult(projectFile, otherEngine);
+        assertNull(mismatchLoad.rows());
+        assertTrue(mismatchLoad.hasWarning());
+
+        // rows.json이 손상되면 오류를 삼키지 않고 경고 문구를 돌려준다.
+        Files.writeString(rowsFile, "{corrupt", StandardCharsets.UTF_8);
+        RowsLoadResult corruptLoad = ReviewEdits.loadRowsResult(projectFile, project);
+        assertNull(corruptLoad.rows());
+        assertTrue(corruptLoad.hasWarning());
     }
 
     @Test

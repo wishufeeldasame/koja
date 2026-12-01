@@ -1,7 +1,5 @@
 package koja.ui;
 
-import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
@@ -41,11 +39,10 @@ import koja.core.Project.Row;
 import koja.core.Project.RowKind;
 import koja.core.Project.VideoType;
 import koja.core.ProjectFiles;
-import koja.core.StageStore;
 import koja.core.StageStore.RowsResult;
 import koja.core.Timecode;
-import koja.engine.Pipeline;
 import koja.ui.ReviewEdits.HiddenItem;
+import koja.ui.ReviewEdits.RowsLoadResult;
 
 /** 검수 화면: 왼쪽 영상, 오른쪽 행 표·편집 도구·숨긴 구간(D-033). 행을 누르면 그 시간으로 영상이 이동한다. */
 final class ReviewView extends SplitPane {
@@ -62,6 +59,7 @@ final class ReviewView extends SplitPane {
     private final MenuItem toggleSpeakerFlagItem = new MenuItem("화자 확인 토글");
     private final MenuItem toggleTextFlagItem = new MenuItem("내용 확인 토글");
     private final MenuItem clearFlagsItem = new MenuItem("플래그 모두 해제");
+    private final Label warningBanner = new Label();
     private final HiddenSegmentsPane hiddenPane;
 
     private Project project;
@@ -74,10 +72,15 @@ final class ReviewView extends SplitPane {
 
     ReviewView() {
         HBox toolbar = buildToolbar();
+        warningBanner.setWrapText(true);
+        warningBanner.setMaxWidth(Double.MAX_VALUE);
+        warningBanner.setStyle("-fx-background-color: #FFF3E0; -fx-border-color: #FB8C00; -fx-padding: 6 8;");
+        warningBanner.setVisible(false);
+        warningBanner.setManaged(false);
         configureTable();
         hiddenPane = new HiddenSegmentsPane(player::seek, this::restoreIgnored);
 
-        VBox right = new VBox(4, toolbar, table, hiddenPane);
+        VBox right = new VBox(4, toolbar, warningBanner, table, hiddenPane);
         VBox.setVgrow(table, Priority.ALWAYS);
 
         getItems().addAll(player, right);
@@ -205,10 +208,14 @@ final class ReviewView extends SplitPane {
     /** 실패할 수 있는 준비를 먼저 끝낸다. 도중에 예외가 나면 이전 프로젝트와 저장 대상이 그대로 남는다. */
     void show(Project project, Path file) {
         Path video = ProjectFiles.playbackVideo(file, project);
+        RowsLoadResult loadedRows = ReviewEdits.loadRowsResult(file, project);
         this.project = project;
         this.file = file;
-        this.rowsResult = loadRowsResult(file, project);
+        this.rowsResult = loadedRows.rows();
         this.dirty = false;
+        warningBanner.setText(loadedRows.hasWarning() ? loadedRows.warning() : "");
+        warningBanner.setVisible(loadedRows.hasWarning());
+        warningBanner.setManaged(loadedRows.hasWarning());
         syncViewFromProject(-1);
         player.load(video);
     }
@@ -363,22 +370,6 @@ final class ReviewView extends SplitPane {
         applyEdit(ReviewEdits.restoreHiddenItem(project, item, rowsResult), selectedRowIndex());
     }
 
-    private static RowsResult loadRowsResult(Path projectFile, Project project) {
-        Project.Stage stage = project.stages() == null ? null : project.stages().get(Pipeline.ROWS);
-        if (stage == null || !stage.done() || "segment-1to1".equals(stage.engine())) {
-            return null;
-        }
-        Path rowsFile = projectFile.toAbsolutePath().resolveSibling(ProjectFiles.ROWS);
-        if (!Files.isRegularFile(rowsFile)) {
-            return null;
-        }
-        try {
-            return StageStore.loadRows(rowsFile);
-        } catch (IOException e) {
-            return null;
-        }
-    }
-
     private void toggleSelectedFlag(Flag flag) {
         int idx = selectedRowIndex();
         if (project == null || idx < 0 || idx >= project.rows().size()) {
@@ -414,9 +405,25 @@ final class ReviewView extends SplitPane {
         col.setEditable(true);
         col.setCellValueFactory(c -> new ReadOnlyObjectWrapper<>(c.getValue().kind()));
         col.setCellFactory(c -> new ReviewCells.KindCell((idx, chosen) -> {
-            if (project != null && idx >= 0 && idx < project.rows().size()) {
-                applyEdit(ReviewEdits.setRowKind(project, idx, chosen, rowsResult), idx);
+            if (project == null || idx < 0 || idx >= project.rows().size()) {
+                return;
             }
+            boolean allowDiscard = false;
+            if (ReviewEdits.willLoseFieldsOnKindChange(project, idx, chosen)) {
+                Alert confirm = new Alert(
+                        Alert.AlertType.CONFIRMATION,
+                        "일본어 질문(QUESTION_JA)으로 바꾸면 이 행의 타임라인·화자·한국어 원문이 비워집니다.\n계속 바꿀까요?",
+                        ButtonType.OK,
+                        ButtonType.CANCEL);
+                confirm.initOwner(getScene().getWindow());
+                confirm.setHeaderText("일본어 질문으로 변경");
+                if (confirm.showAndWait().filter(ButtonType.OK::equals).isEmpty()) {
+                    table.refresh();
+                    return;
+                }
+                allowDiscard = true;
+            }
+            applyEdit(ReviewEdits.setRowKind(project, idx, chosen, rowsResult, allowDiscard), idx);
         }));
         return col;
     }

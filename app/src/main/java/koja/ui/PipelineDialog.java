@@ -75,8 +75,25 @@ final class PipelineDialog {
             alert(owner, Alert.AlertType.ERROR, "처리할 수 없습니다", "가져오기로 만든 프로젝트가 아닙니다. 파일 → 가져오기로 영상을 가져오세요.");
             return;
         }
-        // 저장한 검수 내용(행 또는 숨긴 구간 선택)도 행을 새로 만들면 사라진다. 저장 안 한 편집 확인과 별개로 묻는다.
-        if (hasSavedReviewState(project) && rebuildsRows && !confirm(owner, "행 다시 만들기",
+        // rows.json이 손상됐는데 파일이 남아 있으면 Pipeline.rebuildsRows가 완료로 오인한다. 확인 후 지워 재구조화할 수 있게 한다.
+        String corruptRowsError = unreadableRowsError(projectFile, project);
+        if (corruptRowsError != null) {
+            String message = "rows.json이 손상되어 읽을 수 없습니다(" + corruptRowsError + ").\n"
+                    + (hasSavedReviewState(project)
+                            ? "저장된 검수 내용(행 " + project.rows().size() + "개, 숨긴 구간 " + project.ignoredSegIds().size()
+                                    + "개)을 구조화 결과로 새로 만들고 손상된 rows.json을 다시 생성할까요?"
+                            : "손상된 rows.json을 지우고 5단계 구조화를 다시 실행할까요?");
+            if (!confirm(owner, "손상된 rows.json 복구", message)) {
+                return;
+            }
+            try {
+                Files.deleteIfExists(projectFile.toAbsolutePath().resolveSibling(ProjectFiles.ROWS));
+                rebuildsRows = Pipeline.rebuildsRows(projectFile, project);
+            } catch (IOException e) {
+                alert(owner, Alert.AlertType.ERROR, "처리할 수 없습니다", e.getMessage());
+                return;
+            }
+        } else if (hasSavedReviewState(project) && rebuildsRows && !confirm(owner, "행 다시 만들기",
                 "저장된 검수 내용(행 " + project.rows().size() + "개, 숨긴 구간 " + project.ignoredSegIds().size()
                         + "개)을 구조화 결과로 새로 만듭니다. 계속할까요?")) {
             return;
@@ -220,6 +237,24 @@ final class PipelineDialog {
 
     static boolean hasSavedReviewState(Project project) {
         return !project.rows().isEmpty() || !project.ignoredSegIds().isEmpty();
+    }
+
+    /** 완료 표시가 있는 구조화 rows.json이 디스크에 있지만 읽을 수 없으면 오류 문구를 돌려준다. */
+    static String unreadableRowsError(Path projectFile, Project project) {
+        Project.Stage stage = project.stages() == null ? null : project.stages().get(Pipeline.ROWS);
+        if (stage == null || !stage.done() || "segment-1to1".equals(stage.engine())) {
+            return null;
+        }
+        Path rowsFile = projectFile.toAbsolutePath().resolveSibling(ProjectFiles.ROWS);
+        if (!Files.isRegularFile(rowsFile)) {
+            return null;
+        }
+        try {
+            StageStore.loadRows(rowsFile);
+            return null;
+        } catch (IOException e) {
+            return e.getMessage() == null ? e.toString() : e.getMessage();
+        }
     }
 
     static boolean needsLlm(boolean rebuildsRows, boolean sttPending, Path projectFile, Project project) {

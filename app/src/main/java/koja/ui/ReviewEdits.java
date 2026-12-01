@@ -1,5 +1,8 @@
 package koja.ui;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -21,9 +24,12 @@ import koja.core.Project.Speaker;
 import koja.core.Project.SttSegment;
 import koja.core.Project.VideoType;
 import koja.core.Project.Word;
+import koja.core.ProjectFiles;
+import koja.core.StageStore;
 import koja.core.StageStore.RowsResult;
 import koja.core.StageStore.Unit;
 import koja.core.StageStore.UnitRow;
+import koja.engine.Pipeline;
 
 /**
  * 검수 화면의 순수 데이터 편집 연산(JavaFX 비의존).
@@ -89,19 +95,97 @@ final class ReviewEdits {
         return replaceRow(project, rowIndex, updated);
     }
 
-    static Project setRowKind(Project project, int rowIndex, RowKind kind) {
-        return setRowKind(project, rowIndex, kind, null);
+    /** rows.json 연결 결과. 손상되었거나 현재 project.json과 맞지 않으면 rows는 null이고 warning에 이유를 담는다. */
+    record RowsLoadResult(RowsResult rows, String warning) {
+        boolean hasWarning() {
+            return warning != null && !warning.isBlank();
+        }
     }
 
     /**
-     * 행 종류를 바꾼다. rows.json이 있으면 해당 행에 실제로 속한 절(Unit)만 참조해 다른 절의 원문이 섞이지 않게 하고,
-     * 편집으로 절 대응을 잃었거나 한국어·일본어 원문이 없으면 비우고 TEXT_UNSURE를 단다(절대 규칙 1·2).
+     * project.json과 같은 구조화 실행의 rows.json만 연결한다.
+     * 같은 폴더의 백업 파일(project.json이 아님)이나 엔진·구간 범위가 어긋난 rows.json은 연결하지 않으며,
+     * 파일이 손상된 경우 오류를 삼키지 않고 경고 문구로 알린다(D-073).
      */
+    static RowsLoadResult loadRowsResult(Path projectFile, Project project) {
+        if (projectFile == null || project == null) {
+            return new RowsLoadResult(null, null);
+        }
+        // 폴더의 rows.json은 project.json 전용이다. 백업 파일에는 연결하지 않는다.
+        if (!ProjectFiles.PROJECT.equals(projectFile.getFileName().toString())) {
+            return new RowsLoadResult(null, null);
+        }
+        Project.Stage stage = project.stages() == null ? null : project.stages().get(Pipeline.ROWS);
+        if (stage == null || !stage.done() || "segment-1to1".equals(stage.engine())) {
+            return new RowsLoadResult(null, null);
+        }
+        Path rowsFile = projectFile.toAbsolutePath().resolveSibling(ProjectFiles.ROWS);
+        if (!Files.isRegularFile(rowsFile)) {
+            return new RowsLoadResult(null, null);
+        }
+        RowsResult loaded;
+        try {
+            loaded = StageStore.loadRows(rowsFile);
+        } catch (IOException e) {
+            String msg = e.getMessage() == null ? e.toString() : e.getMessage();
+            return new RowsLoadResult(null,
+                    "rows.json을 읽을 수 없어 일부 숨긴 절을 표시하지 못했습니다(" + msg
+                            + "). 처리 → 전사·화자 구분·구조화 실행으로 구조화를 다시 실행할 수 있습니다.");
+        }
+        if (!isConsistentWithProject(project, stage.engine(), loaded)) {
+            return new RowsLoadResult(null,
+                    "현재 폴더의 rows.json이 이 프로젝트의 구조화 결과와 일치하지 않아 일부 숨긴 절 연결을 비활성화했습니다.");
+        }
+        return new RowsLoadResult(loaded, null);
+    }
+
+    private static boolean isConsistentWithProject(Project project, String stageEngine, RowsResult rowsResult) {
+        if (!Objects.equals(stageEngine, rowsResult.engine())) {
+            return false;
+        }
+        Map<Integer, SttSegment> byId = segmentMap(project);
+        for (Unit u : rowsResult.units()) {
+            SttSegment parent = byId.get(u.segId());
+            if (parent == null) {
+                return false;
+            }
+            if (u.startMs() < parent.startMs() || u.endMs() > parent.endMs()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static boolean willLoseFieldsOnKindChange(Project project, int rowIndex, RowKind targetKind) {
+        Objects.requireNonNull(targetKind, "targetKind");
+        Row row = rowAt(project, rowIndex);
+        if (targetKind != RowKind.QUESTION_JA || row.kind() == RowKind.QUESTION_JA) {
+            return false;
+        }
+        return !isBlank(row.ko()) || row.speakerId() != null || row.startMs() != null;
+    }
+
+    static Project setRowKind(Project project, int rowIndex, RowKind kind) {
+        return setRowKind(project, rowIndex, kind, null, false);
+    }
+
     static Project setRowKind(Project project, int rowIndex, RowKind kind, RowsResult rowsResult) {
+        return setRowKind(project, rowIndex, kind, rowsResult, false);
+    }
+
+    /**
+     * 행 종류를 바꾼다. QUESTION_JA로 바꿀 때 한국어·화자·시각이 지워지면 allowDiscardFields=true 확인을 요구한다.
+     * rows.json이 있으면 해당 행에 실제로 속한 절(Unit)만 참조하고, 대응을 잃었으면 시각을 0으로 만들지 않고 비운다(절대 규칙 1·2).
+     */
+    static Project setRowKind(
+            Project project, int rowIndex, RowKind kind, RowsResult rowsResult, boolean allowDiscardFields) {
         Objects.requireNonNull(kind, "kind");
         Row row = rowAt(project, rowIndex);
         if (row.kind() == kind) {
             return project;
+        }
+        if (!allowDiscardFields && willLoseFieldsOnKindChange(project, rowIndex, kind)) {
+            throw new IllegalStateException("QUESTION_JA로 바꾸면 한국어·화자·시각이 비워집니다. 확인이 필요합니다");
         }
         List<Unit> matchedUnits = findMatchingUnits(row, rowsResult);
         if (kind == RowKind.QUESTION_JA) {
@@ -137,13 +221,14 @@ final class ReviewEdits {
                         ko = row.ko();
                     }
                 } else {
-                    startMs = 0L;
+                    // 절 대응을 복원할 수 없으면 시각을 0초로 지어내지 않고 비워 둔다(절대 규칙 1·2).
+                    startMs = null;
                     speakerId = null;
                     ko = isBlank(row.ko()) ? "" : row.ko();
                 }
             } else {
                 List<SttSegment> segs = lookupSegments(project, row.segIds());
-                startMs = segs.isEmpty() ? 0L : firstKoStartMs(segs);
+                startMs = segs.isEmpty() ? null : firstKoStartMs(segs);
                 speakerId = segs.isEmpty() ? null : segs.getFirst().speakerId();
                 if (isBlank(row.ko())) {
                     ko = joinSegmentKo(segs);
@@ -487,15 +572,23 @@ final class ReviewEdits {
         return ids;
     }
 
-    /** 두 행을 병합할 때 뒤 행에만 있던 복원 단위 ID(+ru<N>)를 병합 행 ID에 보존한다. */
+    /**
+     * 두 행을 병합할 때 뒤 행의 복원 단위 ID(+ru<N>)를 병합 행 ID에 보존한다.
+     * 앞 행이 단일 복원 행(ruN)이면 다른 행과 합쳐졌음을 표시(+m)해 단일 복구 행으로 오인되지 않게 한다.
+     */
     static String mergeRowIds(String firstId, String secondId) {
         Set<Integer> firstUnits = restoredUnitIdsInRowId(firstId);
         Set<Integer> secondUnits = restoredUnitIdsInRowId(secondId);
         StringBuilder sb = new StringBuilder(firstId);
+        boolean appended = false;
         for (Integer unitId : secondUnits) {
             if (!firstUnits.contains(unitId)) {
                 sb.append('+').append(RESTORED_UNIT_PREFIX).append(unitId);
+                appended = true;
             }
+        }
+        if (!appended && pureRestoredUnitId(firstId) != null) {
+            sb.append("+m");
         }
         return sb.toString();
     }
@@ -729,7 +822,8 @@ final class ReviewEdits {
         return a.kind() == b.kind()
                 && Objects.equals(a.speakerId(), b.speakerId())
                 && Objects.equals(normalizeEmpty(a.ko()), normalizeEmpty(b.ko()))
-                && Objects.equals(normalizeEmpty(a.ja()), normalizeEmpty(b.ja()));
+                && Objects.equals(normalizeEmpty(a.ja()), normalizeEmpty(b.ja()))
+                && Objects.equals(canonicalFlags(a.flags()), canonicalFlags(b.flags()));
     }
 
     private static String normalizeEmpty(String s) {
@@ -811,7 +905,11 @@ final class ReviewEdits {
             return false;
         }
         Integer unitId = pureRestoredUnitId(row.id());
-        return unitId != null && rowsResult.ignoredUnitIds().contains(unitId);
+        if (unitId == null || !rowsResult.ignoredUnitIds().contains(unitId)) {
+            return false;
+        }
+        Unit unit = unitMap(rowsResult).get(unitId);
+        return unit != null && List.of(unit.segId()).equals(row.segIds());
     }
 
     private static Long effectiveStartMs(Row row, Map<Integer, SttSegment> byId) {
