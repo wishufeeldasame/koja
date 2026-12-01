@@ -83,6 +83,9 @@ class GlossaryTest {
         assertThrows(IOException.class, () -> Glossary.load("bool", dir));
         assertEquals(List.of(), Glossary.load("empty", dir).terms());
         assertThrows(IOException.class, () -> Glossary.load("none", dir));
+        // 열 수 없는 사용자 파일은 "없음"으로 보고 내장만 쓰지 않는다.
+        Files.createDirectory(dir.resolve("valorant.json"));
+        assertThrows(IOException.class, () -> Glossary.load("valorant", dir));
         assertThrows(IOException.class, () -> Glossary.load("../valorant", dir));
         assertThrows(IOException.class, () -> Glossary.load("Valorant", dir));
     }

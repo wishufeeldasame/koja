@@ -110,7 +110,7 @@ public final class Translator {
     }
 
     /**
-     * 행 하나를 한 번 묻는다. 컨텍스트를 넘으면 원문은 그대로 두고 앞 문맥만 빼서 한 번 더 묻는다.
+     * 행 하나를 한 번 묻는다. 컨텍스트를 넘거나 응답이 잘리면(긴 문맥이 출력 자리를 먹은 경우) 원문은 그대로 두고 앞 문맥만 빼서 한 번 더 묻는다.
      * contextFailed면 문맥을 넣은 같은 요청이 이미 넘친 것이라 바로 문맥 없이 묻는다(D-067).
      */
     private static List<String> askOne(LlmClient llm, List<Row> rows, int i, List<Speaker> speakers, Glossary glossary,
@@ -118,7 +118,7 @@ public final class Translator {
         if (!contextFailed) {
             try {
                 return ask(llm, rows, List.of(i), speakers, glossary, CONTEXT, null);
-            } catch (ContextLengthExceededException e) {
+            } catch (ContextLengthExceededException | OutputTruncatedException e) {
                 // 아래에서 문맥을 빼고 다시 묻는다.
             }
         }
@@ -128,13 +128,14 @@ public final class Translator {
         }
         try {
             return ask(llm, rows, List.of(i), speakers, glossary, 0, null);
-        } catch (ContextLengthExceededException e) {
+        } catch (ContextLengthExceededException | OutputTruncatedException e) {
             return null;
         }
     }
 
     /**
      * 검증을 통과한 번역(batch 순서) 또는 null. 컨텍스트 초과는 같은 요청을 다시 보내지 않고 그대로 던진다(D-067).
+     * 출력 잘림은 묶음이면 검증 실패로 다시 묻고, 행 하나씩이면 던진다.
      * st가 null이면 행 하나씩 묻는 대체 경로라 한 번만 묻고 통계를 세지 않는다.
      */
     private static List<String> ask(LlmClient llm, List<Row> rows, List<Integer> batch, List<Speaker> speakers,
@@ -157,6 +158,10 @@ public final class Translator {
                 }
                 error = p.error();
             } catch (OutputTruncatedException e) {
+                // 행 하나씩 묻는 경로는 askOne이 문맥을 빼고 다시 묻도록 넘긴다.
+                if (st == null) {
+                    throw e;
+                }
                 error = "出力が長さ制限で切れました。";
             }
             if (st != null && attempt < tries - 1) {

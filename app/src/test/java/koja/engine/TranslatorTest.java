@@ -184,6 +184,27 @@ class TranslatorTest {
     }
 
     @Test
+    void truncatedSingleRowRetriesWithoutContext() throws Exception {
+        FakeLlm llm = new FakeLlm() {
+            @Override
+            public Response complete(Request request) throws IOException {
+                if (ids(request).size() > 1 || user(request).contains("直前の文脈")) {
+                    requests.add(request);
+                    throw new OutputTruncatedException("잘림", "", null);
+                }
+                return super.complete(request);
+            }
+        };
+
+        Translator.Result r = Translator.run(llm, lines(2), SPEAKERS, Glossary.EMPTY, f -> {});
+
+        // 묶음 2번(재시도 포함) → r1(문맥 없음) → r2 문맥 포함 잘림 → r2 문맥 없이.
+        assertEquals(5, llm.requests.size());
+        assertEquals("訳r2", r.rows().get(1).ja());
+        assertEquals(new Translator.Stats(1, 0, 1, 1, 0), r.stats());
+    }
+
+    @Test
     void firstRowOverflowIsNotResent() throws Exception {
         FakeLlm llm = new FakeLlm() {
             @Override

@@ -2,7 +2,7 @@ package koja.core;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -45,9 +45,16 @@ public record Glossary(int version, String id, String name, List<Term> terms) {
         if (in != null) {
             builtin = parse(JsonFiles.read(in, "내장 용어집 " + id + ".json", JsonNode.class), "내장 용어집 " + id);
         }
-        Path file = userDir == null ? null : userDir.resolve(id + ".json");
-        Glossary user = file != null && Files.isRegularFile(file) ? parse(JsonFiles.read(file, JsonNode.class), file.toString())
-                : null;
+        Glossary user = null;
+        if (userDir != null) {
+            Path file = userDir.resolve(id + ".json");
+            // 권한 문제 등은 "없음"으로 넘기지 않는다. 사용자 표기가 조용히 빠진다.
+            try {
+                user = parse(JsonFiles.read(file, JsonNode.class), file.toString());
+            } catch (NoSuchFileException e) {
+                user = null;
+            }
+        }
         if (builtin == null && user == null) {
             throw new IOException("용어집을 찾을 수 없습니다: " + id);
         }
