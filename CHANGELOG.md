@@ -52,6 +52,7 @@ PR마다 `Unreleased`에 한 줄씩 추가한다. 릴리스할 때 `Unreleased`�
 - 설치파일에 `llama-server`(`b12655`) 번들·CI·jpackage 연결 및 윈도우 공유 `cuda/` 통합(`scripts/bundle_llama.sh`, `koja.runtime.LlamaServer`, `app/build.gradle.kts`, `.github/workflows/build.yml`): `bundle_llama.sh` 2인자(`OUT`, `CUDA_OUT`) 구조로 윈도우 CUDA 런타임 DLL 중복 제거 및 기존 `cuda/` 재사용, `LlamaServer.processEnvironment`의 윈도우 형제 `cuda/` 대소문자 보존 `PATH` 전치, CI 캐시 분리 및 `.dmg`/`.msi` 안 `llama/llama-server`·고지 검사 추가(D-069). 통합 `.msi` 윈도우 일괄 실기 확인 일정 기록(D-068)
 
 ### 변경
+- 2·3차 재리뷰는 직전 리뷰 대상 커밋 이후 수정분만 보고(`review-base/<PR번호>` 브랜치를 `--base`로), 리뷰 중에는 `develop`을 병합하지 않음(D-086)
 - 작업 분배를 Antigravity Gemini 4 Neon에서 Claude Code Sonnet 허브로 옮기고 모델별 역할을 다시 나눔: 기획·규칙 관련 큰 작업은 Opus, 그 외 큰 작업은 Antigravity Orchestrator(Carbon), 중간 구현은 Orchestrator(Neon), 문서는 Neon, 보일러플레이트·의존성 올리기는 Hydrogen(추론 high 이상), 파트너 모델은 비상용. 작업 하나는 워커 하나가 코드·테스트·문서·PR까지. 리뷰는 Antigravity를 빼고 Codex 중심으로(D-085)
 - 구현·리뷰 흐름 정돈(`AGENTS.md`, D-084, D-083 대체): 구현 전 설계·결정·인접 코드·불변식 사전 숙지 및 엣지 케이스 정리 의무 추가, PR 전 자가 점검·교차 모델 리뷰 분산 유지, 리뷰 상한을 최대 3회(보통 1~2회 종료, 2차 추가 수정 시 3차 최종 확인)로 조정
 - 코드 리뷰 흐름 효율화(`AGENTS.md`, D-083): 리뷰 최대 2회 상한(1차 본리뷰 P1 일괄 수정 → 2차 수정 커밋 `git show` 회귀 확인, 새 P1 치명 버그만 1회 예외), 기본 리뷰어를 Codex 단일에서 교차 모델(Claude Code ↔ Antigravity Gemini, Codex → Claude Code; Codex는 고위험 PR·여유 시 선택)로 분산, draft PR 전 `spec-reviewer`·`cross-platform-checker` 자가 점검·경계 테스트 추가
