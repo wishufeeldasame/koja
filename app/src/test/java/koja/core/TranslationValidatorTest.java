@@ -40,6 +40,8 @@ class TranslationValidatorTest {
         assertTrue(TranslationValidator.parse(items("r3", "三", "r1", "一"), IDS).error().contains("순서"));
         assertTrue(TranslationValidator.parse(items("r1", "一", "r3", " "), IDS).error().contains("r3"));
         assertTrue(TranslationValidator.parse("[", IDS).error().contains("JSON"));
+        assertTrue(TranslationValidator.parse("{\"items\":[{\"id\":\"r3\",\"id\":\"r1\",\"ja\":\"一\"},"
+                + "{\"id\":\"r3\",\"ja\":\"三\"}]}", IDS).error().contains("JSON"));
         assertTrue(TranslationValidator.parse("{\"rows\":[]}", IDS).error().contains("items"));
         assertTrue(TranslationValidator.parse("{\"items\":[{\"id\":1,\"ja\":\"一\"},{\"id\":\"r3\",\"ja\":\"三\"}]}", IDS)
                 .error() != null);

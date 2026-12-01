@@ -8,6 +8,7 @@ import java.util.Set;
 import koja.core.Project.Row;
 import koja.core.Project.RowKind;
 import tools.jackson.core.JacksonException;
+import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -15,7 +16,8 @@ import tools.jackson.databind.json.JsonMapper;
  * 7단계 번역 응답 검증과 반영(D-080). LLM은 행 id와 ja만 돌려주고, 시간·원문·segIds는 코드가 행에서 그대로 옮긴다(절대 규칙 1).
  */
 public final class TranslationValidator {
-    private static final JsonMapper JSON = JsonMapper.builder().build();
+    // 한 객체에 id가 두 번 오면 Jackson은 마지막 값만 남겨 엉뚱한 행이 검증을 통과한다.
+    private static final JsonMapper JSON = JsonMapper.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION).build();
 
     /** ja는 요청 id 순서. 틀리면 ja가 null이고 error에 다시 물을 때 덧붙일 이유가 있다. */
     public record Parsed(List<String> ja, String error) {}
