@@ -65,9 +65,7 @@ public final class Translator {
             } else {
                 st[3]++;
                 for (int i : batch) {
-                    // 한 행 묶음이 넘쳤으면 같은 요청을 다시 보내지 않고 문맥 없이 묻는다(D-067).
-                    List<String> one = askOne(llm, working, i, speakers, glossary,
-                            overflow && batch.size() == 1 ? 0 : CONTEXT);
+                    List<String> one = askOne(llm, working, i, speakers, glossary, overflow && batch.size() == 1);
                     if (one == null) {
                         st[4]++;
                     } else {
@@ -111,15 +109,22 @@ public final class Translator {
         return out;
     }
 
-    /** 행 하나를 한 번 묻는다. 컨텍스트를 넘으면 원문은 그대로 두고 앞 문맥만 빼서 한 번 더 묻는다. */
+    /**
+     * 행 하나를 한 번 묻는다. 컨텍스트를 넘으면 원문은 그대로 두고 앞 문맥만 빼서 한 번 더 묻는다.
+     * contextFailed면 문맥을 넣은 같은 요청이 이미 넘친 것이라 바로 문맥 없이 묻는다(D-067).
+     */
     private static List<String> askOne(LlmClient llm, List<Row> rows, int i, List<Speaker> speakers, Glossary glossary,
-            int context) throws IOException, InterruptedException {
-        try {
-            return ask(llm, rows, List.of(i), speakers, glossary, context, null);
-        } catch (ContextLengthExceededException e) {
-            if (context == 0) {
-                return null;
+            boolean contextFailed) throws IOException, InterruptedException {
+        if (!contextFailed) {
+            try {
+                return ask(llm, rows, List.of(i), speakers, glossary, CONTEXT, null);
+            } catch (ContextLengthExceededException e) {
+                // 아래에서 문맥을 빼고 다시 묻는다.
             }
+        }
+        // 첫 행은 앞 문맥이 없어 문맥을 빼도 같은 요청이다.
+        if (i == 0) {
+            return null;
         }
         try {
             return ask(llm, rows, List.of(i), speakers, glossary, 0, null);

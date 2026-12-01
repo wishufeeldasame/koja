@@ -184,6 +184,23 @@ class TranslatorTest {
     }
 
     @Test
+    void firstRowOverflowIsNotResent() throws Exception {
+        FakeLlm llm = new FakeLlm() {
+            @Override
+            public Response complete(Request request) throws IOException {
+                requests.add(request);
+                throw new ContextLengthExceededException("넘침", 9000, 8192);
+            }
+        };
+
+        Translator.Result r = Translator.run(llm, lines(1), SPEAKERS, Glossary.EMPTY, f -> {});
+
+        assertEquals(1, llm.requests.size());
+        assertNull(r.rows().getFirst().ja());
+        assertEquals(new Translator.Stats(1, 0, 0, 1, 1), r.stats());
+    }
+
+    @Test
     void putsOnlyMatchingGlossaryTermsInPrompt() throws Exception {
         Glossary g = new Glossary(1, "game", "게임B", List.of(new Glossary.Term("발언1", "発言いち", null),
                 new Glossary.Term("없는말", "ない", null)));

@@ -56,6 +56,9 @@ class TranslationValidatorTest {
         assertTrue(TranslationValidator.needsTranslation(row("r1", RowKind.QUESTION_KO, "가", null)));
         assertFalse(TranslationValidator.needsTranslation(row("r1", RowKind.QUESTION_JA, null, null)));
         assertFalse(TranslationValidator.needsTranslation(row("r1", RowKind.LINE, "가", "사람이 고침")));
+        // 검수 화면에서 비운 셀은 빈 문자열로 저장된다.
+        assertTrue(TranslationValidator.needsTranslation(row("r1", RowKind.LINE, "가", "")));
+        assertTrue(TranslationValidator.needsTranslation(row("r1", RowKind.LINE, "가", " ")));
         assertFalse(TranslationValidator.needsTranslation(row("r1", RowKind.LINE, " ", null)));
     }
 

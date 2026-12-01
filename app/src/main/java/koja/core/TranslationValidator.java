@@ -22,9 +22,12 @@ public final class TranslationValidator {
 
     private TranslationValidator() {}
 
-    /** 번역 대상: 한국어 행 중 원문이 있고 ja가 아직 없는 것. QUESTION_JA와 사람이 채운 ja는 건드리지 않는다. */
+    /**
+     * 번역 대상: 한국어 행 중 원문이 있고 ja가 아직 없는 것. 검수 화면은 비운 셀을 빈 문자열로 저장하므로 공백도 없음으로 본다.
+     * QUESTION_JA와 사람이 채운 ja는 건드리지 않는다.
+     */
     public static boolean needsTranslation(Row r) {
-        return (r.kind() == RowKind.LINE || r.kind() == RowKind.QUESTION_KO) && r.ja() == null
+        return (r.kind() == RowKind.LINE || r.kind() == RowKind.QUESTION_KO) && (r.ja() == null || r.ja().isBlank())
                 && r.ko() != null && !r.ko().isBlank();
     }
 
