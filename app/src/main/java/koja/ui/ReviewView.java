@@ -1,5 +1,7 @@
 package koja.ui;
 
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
@@ -26,6 +28,7 @@ import javafx.scene.control.TableCell;
 import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableRow;
 import javafx.scene.control.TableView;
+import javafx.scene.control.Tooltip;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
@@ -36,7 +39,11 @@ import koja.core.Project.Row;
 import koja.core.Project.RowKind;
 import koja.core.Project.VideoType;
 import koja.core.ProjectFiles;
+import koja.core.StageStore;
+import koja.core.StageStore.RowsResult;
 import koja.core.Timecode;
+import koja.engine.Pipeline;
+import koja.ui.ReviewEdits.HiddenItem;
 
 /** 검수 화면: 왼쪽 영상, 오른쪽 행 표·편집 도구·숨긴 구간(D-033). 행을 누르면 그 시간으로 영상이 이동한다. */
 final class ReviewView extends SplitPane {
@@ -57,6 +64,7 @@ final class ReviewView extends SplitPane {
 
     private Project project;
     private Path file;
+    private RowsResult rowsResult;
     private Map<String, String> speakerNames = Map.of();
     private boolean dirty;
     private boolean syncing;
@@ -181,6 +189,7 @@ final class ReviewView extends SplitPane {
             boolean canMergeNext = idx + 1 < project.rows().size()
                     && RowSplitMerge.canMerge(item, project.rows().get(idx + 1));
             merge.setDisable(!canMergeNext);
+            hide.setDisable(!ReviewEdits.canHideRow(project, idx, rowsResult));
         });
         toggleSpeaker.setOnAction(e -> toggleSelectedFlag(Flag.SPEAKER_UNSURE));
         toggleText.setOnAction(e -> toggleSelectedFlag(Flag.TEXT_UNSURE));
@@ -196,6 +205,7 @@ final class ReviewView extends SplitPane {
         Path video = ProjectFiles.playbackVideo(file, project);
         this.project = project;
         this.file = file;
+        this.rowsResult = loadRowsResult(file, project);
         this.dirty = false;
         syncViewFromProject(-1);
         player.load(video);
@@ -259,7 +269,7 @@ final class ReviewView extends SplitPane {
             if (selectIndex >= 0 && !rows.isEmpty()) {
                 table.getSelectionModel().select(Math.min(selectIndex, rows.size() - 1));
             }
-            hiddenPane.update(ReviewEdits.ignoredSegments(project), speakerNames);
+            hiddenPane.update(ReviewEdits.hiddenItems(project, rowsResult), speakerNames);
             updateActionButtons();
         } finally {
             syncing = false;
@@ -270,7 +280,11 @@ final class ReviewView extends SplitPane {
         int idx = selectedRowIndex();
         boolean hasSelection = project != null && idx >= 0 && idx < project.rows().size();
         splitButton.setDisable(!hasSelection);
-        hideButton.setDisable(!hasSelection);
+        boolean canHide = hasSelection && ReviewEdits.canHideRow(project, idx, rowsResult);
+        hideButton.setDisable(!canHide);
+        hideButton.setTooltip(!hasSelection || canHide
+                ? null
+                : new Tooltip("다른 행과 STT 구간을 공유하거나 연결된 구간이 없어 숨길 수 없습니다"));
         flagMenu.setDisable(!hasSelection);
         boolean canMerge = hasSelection && idx + 1 < project.rows().size()
                 && RowSplitMerge.canMerge(project.rows().get(idx), project.rows().get(idx + 1));
@@ -318,19 +332,35 @@ final class ReviewView extends SplitPane {
 
     private void hideSelected() {
         int idx = selectedRowIndex();
-        if (project == null || idx < 0 || idx >= project.rows().size()) {
+        if (project == null || !ReviewEdits.canHideRow(project, idx, rowsResult)) {
             return;
         }
         commitActiveEdit();
-        applyEdit(ReviewEdits.hideRow(project, idx), idx);
+        applyEdit(ReviewEdits.hideRow(project, idx, rowsResult), idx);
     }
 
-    private void restoreIgnored(int segId) {
-        if (project == null) {
+    private void restoreIgnored(HiddenItem item) {
+        if (project == null || item == null) {
             return;
         }
         commitActiveEdit();
-        applyEdit(ReviewEdits.restoreIgnoredSegment(project, segId), selectedRowIndex());
+        applyEdit(ReviewEdits.restoreHiddenItem(project, item, rowsResult), selectedRowIndex());
+    }
+
+    private static RowsResult loadRowsResult(Path projectFile, Project project) {
+        Project.Stage stage = project.stages() == null ? null : project.stages().get(Pipeline.ROWS);
+        if (stage == null || !stage.done() || "segment-1to1".equals(stage.engine())) {
+            return null;
+        }
+        Path rowsFile = projectFile.toAbsolutePath().resolveSibling(ProjectFiles.ROWS);
+        if (!Files.isRegularFile(rowsFile)) {
+            return null;
+        }
+        try {
+            return StageStore.loadRows(rowsFile);
+        } catch (IOException e) {
+            return null;
+        }
     }
 
     private void toggleSelectedFlag(Flag flag) {

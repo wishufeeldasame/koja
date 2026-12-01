@@ -17,6 +17,12 @@ import koja.core.Project.Speaker;
 import koja.core.Project.SttSegment;
 import koja.core.Project.VideoType;
 import koja.core.Project.Word;
+import koja.core.StageStore;
+import koja.core.StageStore.RowsResult;
+import koja.core.StageStore.SpeakerRole;
+import koja.core.StageStore.Unit;
+import koja.core.StageStore.UnitRow;
+import koja.ui.ReviewEdits.HiddenItem;
 import koja.ui.RowSplitMerge.SplitPlan;
 import org.junit.jupiter.api.Test;
 
@@ -61,7 +67,10 @@ class ReviewEditsTest {
     void restoresIgnoredSegmentInTimelineOrderAndRemovesFromIgnoredList() {
         Project base = sampleProject();
 
-        assertEquals(List.of(3), ReviewEdits.ignoredSegments(base).stream().map(SttSegment::id).toList());
+        List<HiddenItem> hidden = ReviewEdits.hiddenItems(base, null);
+        assertEquals(1, hidden.size());
+        assertEquals(3, hidden.get(0).segId());
+        assertFalse(hidden.get(0).isUnit());
 
         Project restored = ReviewEdits.restoreIgnoredSegment(base, 3);
 
@@ -94,22 +103,72 @@ class ReviewEditsTest {
     }
 
     @Test
-    void hideRowMovesExclusiveSegmentsToIgnoredAndPreservesSharedSegments() {
+    void surfacesAndRestoresPartiallyIgnoredUnitsFromRowsJson() {
+        Project base = sampleProject();
+        Unit kept = new Unit(1, 2, 4_000, 5_200, "ko", "S1", "안녕하세요.",
+                List.of(new Word(4_150, 5_100, "안녕하세요.")), null);
+        Unit ignoredClause = new Unit(2, 2, 5_300, 7_000, "ko", "S2", "반갑습니다.",
+                List.of(new Word(5_400, 6_800, "반갑습니다.")), null);
+        RowsResult rowsResult = new RowsResult(
+                StageStore.CURRENT_VERSION,
+                "llama-server/gemma-4-e4b",
+                VideoType.INTERVIEW_JA,
+                Map.of("S1", SpeakerRole.INTERVIEWEE, "S2", SpeakerRole.INTERPRETER),
+                List.of(kept, ignoredClause),
+                List.of(new UnitRow("r2", RowKind.LINE, List.of(1), List.of())),
+                List.of(2));
+
+        List<HiddenItem> hidden = ReviewEdits.hiddenItems(base, rowsResult);
+        assertEquals(2, hidden.size());
+        assertTrue(hidden.get(0).isUnit());
+        assertEquals(2, hidden.get(0).unitId());
+        assertEquals(5_400L, hidden.get(0).displayStartMs());
+        assertEquals("반갑습니다.", hidden.get(0).text());
+
+        Project restored = ReviewEdits.restoreHiddenItem(base, hidden.get(0), rowsResult);
+        assertEquals(4, restored.rows().size());
+        Row added = restored.rows().get(2);
+        assertEquals("ru2", added.id());
+        assertEquals(5_400L, added.startMs());
+        assertEquals("반갑습니다.", added.ko());
+        assertEquals(List.of(2), added.segIds());
+        assertEquals(List.of(Flag.SPEAKER_UNSURE), added.flags());
+
+        // 복구한 단위는 숨긴 목록에서 사라지고, 다시 숨기면 되돌아온다.
+        assertEquals(1, ReviewEdits.hiddenItems(restored, rowsResult).size());
+        assertTrue(ReviewEdits.canHideRow(restored, 2, rowsResult));
+        Project hiddenAgain = ReviewEdits.hideRow(restored, 2, rowsResult);
+        assertEquals(3, hiddenAgain.rows().size());
+        assertEquals(2, ReviewEdits.hiddenItems(hiddenAgain, rowsResult).size());
+    }
+
+    @Test
+    void hideRowMovesExclusiveSegmentsToIgnoredAndBlocksSharedOrEmptySegments() {
         Project base = sampleProject();
 
+        assertTrue(ReviewEdits.canHideRow(base, 1));
         Project hidden = ReviewEdits.hideRow(base, 1);
         assertEquals(2, hidden.rows().size());
         assertEquals(List.of(2, 3), hidden.ignoredSegIds());
 
-        // D-045처럼 두 행이 같은 segId(1)를 공유할 때 한 행만 숨기면 segId 1은 무시 목록에 넣지 않는다.
+        // 두 행이 같은 segId(1)를 공유하면 숨긴 행이 복구 불가하므로 숨기기를 막는다(D-033).
         Project shared = new Project(
                 base.version(), base.source(), base.meta(), base.videoType(), base.speakers(), base.sttSegments(),
                 List.of(
                         base.rows().get(0),
                         new Row("r1_ko", RowKind.LINE, 1_200L, "S1", "첫 답변입니다", null, List.of(1), List.of())),
                 List.of(3), base.glossary(), base.stages());
-        Project hideOneShared = ReviewEdits.hideRow(shared, 0);
-        assertEquals(List.of(3), hideOneShared.ignoredSegIds());
+        assertFalse(ReviewEdits.canHideRow(shared, 0));
+        assertFalse(ReviewEdits.canHideRow(shared, 1));
+        assertThrows(IllegalArgumentException.class, () -> ReviewEdits.hideRow(shared, 0));
+
+        // 연결된 segIds가 빈 행도 복구 불가하므로 막는다.
+        Project emptySegs = new Project(
+                base.version(), base.source(), base.meta(), base.videoType(), base.speakers(), base.sttSegments(),
+                List.of(new Row("r0", RowKind.QUESTION_JA, null, null, null, "질문", List.of(), List.of())),
+                List.of(), base.glossary(), base.stages());
+        assertFalse(ReviewEdits.canHideRow(emptySegs, 0));
+        assertThrows(IllegalArgumentException.class, () -> ReviewEdits.hideRow(emptySegs, 0));
     }
 
     @Test
@@ -119,10 +178,8 @@ class ReviewEditsTest {
         Project confirmed = ReviewEdits.updateSpeaker(base, "S2", "선수B", true);
         assertEquals("선수B", confirmed.speakers().get(1).name());
         assertTrue(confirmed.speakers().get(1).confirmed());
-        // S2의 행 r4에서 SPEAKER_UNSURE가 해제되고 TEXT_UNSURE는 유지된다.
         assertEquals(List.of(Flag.TEXT_UNSURE), confirmed.rows().get(2).flags());
 
-        // 확정 → 미확정으로 되돌리면 SPEAKER_UNSURE가 다시 붙는다.
         Project unconfirmed = ReviewEdits.updateSpeaker(confirmed, "S2", "화자 미확인 1", false);
         assertFalse(unconfirmed.speakers().get(1).confirmed());
         assertEquals(List.of(Flag.SPEAKER_UNSURE, Flag.TEXT_UNSURE), unconfirmed.rows().get(2).flags());
@@ -145,7 +202,7 @@ class ReviewEditsTest {
     }
 
     @Test
-    void changesRowKindRespectingQuestionJaRules() {
+    void changesRowKindRespectingQuestionJaRulesWithoutCopyingKoreanStt() {
         Project base = sampleProject();
 
         // LINE → QUESTION_KO: 시간·화자·텍스트 유지
@@ -154,15 +211,24 @@ class ReviewEditsTest {
         assertEquals(4_150L, qko.rows().get(1).startMs());
         assertEquals("S1", qko.rows().get(1).speakerId());
 
-        // LINE → QUESTION_JA: 시간·화자·한국어·SPEAKER_UNSURE 비움
-        Project qja = ReviewEdits.setRowKind(base, 2, RowKind.QUESTION_JA);
-        Row changed = qja.rows().get(2);
+        // ja가 비어 있는 한국어 행(segId=4, lang=ko) → QUESTION_JA: 한국어 STT를 ja에 복사하지 않고 빈 칸 + TEXT_UNSURE
+        Project qjaFromKo = ReviewEdits.setRowKind(base, 2, RowKind.QUESTION_JA);
+        Row changed = qjaFromKo.rows().get(2);
         assertEquals(RowKind.QUESTION_JA, changed.kind());
         assertNull(changed.startMs());
         assertNull(changed.speakerId());
         assertNull(changed.ko());
-        assertEquals("다음 질문입니다", changed.ja());
+        assertEquals("", changed.ja());
         assertEquals(List.of(Flag.TEXT_UNSURE), changed.flags());
+
+        // 일본어 원문 구간(segId=1, lang=ja)이 연결된 행 → QUESTION_JA: 일본어 원문만 자동 채움
+        Project lineWithJaSeg = new Project(
+                base.version(), base.source(), base.meta(), base.videoType(), base.speakers(), base.sttSegments(),
+                List.of(new Row("r1_ko", RowKind.LINE, 1_200L, "S1", "첫 답변입니다", null, List.of(1), List.of())),
+                List.of(), base.glossary(), base.stages());
+        Row qjaFromJa = ReviewEdits.setRowKind(lineWithJaSeg, 0, RowKind.QUESTION_JA).rows().get(0);
+        assertEquals("질문입니다", qjaFromJa.ja());
+        assertEquals(List.of(), qjaFromJa.flags());
 
         // QUESTION_JA → LINE: 연결된 STT 구간에서 시간·화자·한국어 후보 복구
         Project backToLine = ReviewEdits.setRowKind(base, 0, RowKind.LINE);
@@ -187,55 +253,67 @@ class ReviewEditsTest {
         Project clearedAll = ReviewEdits.clearAllFlags(readded, 2);
         assertEquals(List.of(), clearedAll.rows().get(2).flags());
 
-        // QUESTION_JA에는 SPEAKER_UNSURE를 달지 않는다.
         Project qjaFlagAttempt = ReviewEdits.setFlag(base, 0, Flag.SPEAKER_UNSURE, true);
         assertEquals(List.of(), qjaFlagAttempt.rows().get(0).flags());
     }
 
     @Test
-    void splitsSingleSegmentRowUsingWordTimestamps() {
-        Project base = sampleProject();
-        SplitPlan plan = RowSplitMerge.defaultSplitPlan(base, 1);
+    void splitsSingleSegmentRowFromCurrentRowStartMsWord() {
+        SttSegment longSeg = new SttSegment(10, 1_000, 10_000, "하나 둘 셋 넷 다섯 여섯", "ko", "S1",
+                List.of(
+                        new Word(1_000, 2_000, "하나"),
+                        new Word(2_000, 3_000, "둘"),
+                        new Word(4_000, 5_000, "셋"),
+                        new Word(5_000, 6_000, "넷"),
+                        new Word(7_000, 8_000, "다섯"),
+                        new Word(8_000, 9_500, "여섯")),
+                null);
+        // 구간 중간(3번째 단어, 4_000ms)부터 시작하는 행을 둘로 나눌 때 5번째 단어(7_000ms)를 찾아야 한다.
+        Row midRow = new Row("r10_b", RowKind.LINE, 4_000L, "S1", "셋 넷 다섯 여섯", null, List.of(10), List.of());
+        Project project = new Project(
+                Project.CURRENT_VERSION,
+                new Project.Source("a.mp4", 10_000),
+                new Project.Meta("t", "", List.of()),
+                VideoType.FREE,
+                List.of(new Speaker("S1", "선수A", true)),
+                List.of(longSeg),
+                List.of(midRow),
+                List.of(),
+                "valorant",
+                Map.of());
 
-        assertEquals("안녕하세요.", plan.firstKo());
-        assertEquals("반갑습니다.", plan.secondKo());
-        assertEquals(5_400L, plan.secondStartMs());
-
-        Project split = RowSplitMerge.splitRow(base, 1, 0, plan.firstKo(), plan.secondKo(), "こんにちは。", "初めまして。");
-        assertEquals(4, split.rows().size());
-        Row first = split.rows().get(1);
-        Row second = split.rows().get(2);
-        assertEquals("r2", first.id());
-        assertEquals("r2_2", second.id());
-        assertEquals(4_150L, first.startMs());
-        assertEquals(5_400L, second.startMs());
-        assertEquals(List.of(2), first.segIds());
-        assertEquals(List.of(2), second.segIds());
-        assertEquals("안녕하세요.", first.ko());
-        assertEquals("반갑습니다.", second.ko());
+        Project split = RowSplitMerge.splitRow(project, 0, 0, "셋 넷", "다섯 여섯", null, null);
+        assertEquals(2, split.rows().size());
+        assertEquals(4_000L, split.rows().get(0).startMs());
+        assertEquals(7_000L, split.rows().get(1).startMs());
     }
 
     @Test
-    void splitsMultiSegmentRowBySegmentBoundary() {
+    void splitsMultiSegmentRowPreservingEditedOrPartialClauseText() {
         Project base = sampleProject();
-        Row multi = new Row("r_multi", RowKind.LINE, 4_150L, "S1", "안녕하세요. 반갑습니다. 다음 질문입니다", null,
+        // 원본과 일치하면 구간 경계 텍스트를 그대로 사용한다.
+        Row unedited = new Row("r_multi", RowKind.LINE, 4_150L, "S1", "안녕하세요. 반갑습니다. 다음 질문입니다", null,
                 List.of(2, 4), List.of());
-        Project withMulti = new Project(
+        Project withUnedited = new Project(
                 base.version(), base.source(), base.meta(), base.videoType(), base.speakers(), base.sttSegments(),
-                List.of(multi), List.of(1, 3), base.glossary(), base.stages());
+                List.of(unedited), List.of(1, 3), base.glossary(), base.stages());
+        SplitPlan exact = RowSplitMerge.splitPlanAtSegment(withUnedited, 0, 1);
+        assertFalse(exact.textPreservedFromRow());
+        assertEquals("안녕하세요. 반갑습니다.", exact.firstKo());
+        assertEquals("다음 질문입니다", exact.secondKo());
+        assertEquals(11_100L, exact.secondStartMs());
 
-        SplitPlan plan = RowSplitMerge.splitPlanAtSegment(withMulti, 0, 1);
-        assertEquals(1, plan.segSplitIndex());
-        assertEquals("안녕하세요. 반갑습니다.", plan.firstKo());
-        assertEquals("다음 질문입니다", plan.secondKo());
-        assertEquals(11_100L, plan.secondStartMs());
-
-        Project split = RowSplitMerge.splitRow(withMulti, 0, 1, plan.firstKo(), plan.secondKo(), null, null);
-        assertEquals(2, split.rows().size());
-        assertEquals(List.of(2), split.rows().get(0).segIds());
-        assertEquals(List.of(4), split.rows().get(1).segIds());
-        assertEquals(4_150L, split.rows().get(0).startMs());
-        assertEquals(11_100L, split.rows().get(1).startMs());
+        // 사용자가 교정했거나 일부 절이 제외된 행은 부모 구간 전체로 덮지 않고 현재 행 텍스트를 보존한다.
+        Row edited = new Row("r_edited", RowKind.LINE, 4_150L, "S1", "교정한 앞 문장. 교정한 뒤 문장.", null,
+                List.of(2, 4), List.of());
+        Project withEdited = new Project(
+                base.version(), base.source(), base.meta(), base.videoType(), base.speakers(), base.sttSegments(),
+                List.of(edited), List.of(1, 3), base.glossary(), base.stages());
+        SplitPlan preserved = RowSplitMerge.splitPlanAtSegment(withEdited, 0, 1);
+        assertTrue(preserved.textPreservedFromRow());
+        assertEquals("교정한 앞 문장.", preserved.firstKo());
+        assertEquals("교정한 뒤 문장.", preserved.secondKo());
+        assertEquals(11_100L, preserved.secondStartMs());
     }
 
     @Test

@@ -4,10 +4,15 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import koja.core.Project;
+import koja.core.Project.SttSegment;
+import koja.core.ProjectFiles;
+import koja.core.StageStore;
+import koja.core.StageStore.SttResult;
 import koja.engine.LlamaModel;
 import koja.engine.Pipeline;
 import koja.runtime.AppSettings;
@@ -34,7 +39,9 @@ class PipelineDialogTest {
     }
 
     @Test
-    void decidesWhenLlmIsNeeded() {
+    void decidesWhenLlmIsNeededIncludingResumeAfterSttWithEmptyProjectSegments() throws IOException {
+        Path projectFile = tmp.resolve(ProjectFiles.PROJECT);
+        Path sttFile = tmp.resolve(ProjectFiles.STT);
         Project emptySegments = new Project(
                 Project.CURRENT_VERSION,
                 new Project.Source("a.mp4", 1_000),
@@ -45,13 +52,38 @@ class PipelineDialogTest {
                 new Project.Source("a.mp4", 1_000),
                 new Project.Meta("t", "", List.of()),
                 null, List.of(),
-                List.of(new Project.SttSegment(1, 0, 500, "안녕", "ko", null)),
+                List.of(new SttSegment(1, 0, 500, "안녕", "ko", null)),
                 List.of(), List.of(), null, Map.of());
 
-        assertTrue(PipelineDialog.needsLlm(true, true, emptySegments));
-        assertFalse(PipelineDialog.needsLlm(true, false, emptySegments));
-        assertTrue(PipelineDialog.needsLlm(true, false, withSegments));
-        assertFalse(PipelineDialog.needsLlm(false, false, withSegments));
+        assertTrue(PipelineDialog.needsLlm(true, true, projectFile, emptySegments));
+        assertTrue(PipelineDialog.needsLlm(true, false, projectFile, withSegments));
+        assertFalse(PipelineDialog.needsLlm(false, false, projectFile, withSegments));
+
+        // STT 완료 후 화자 구분 중 취소하면 project.sttSegments는 비어 있지만 stt.json에 발언이 있다.
+        StageStore.saveStt(new SttResult(StageStore.CURRENT_VERSION, "whisper",
+                List.of(new SttSegment(1, 0, 500, "안녕", "ko", null))), sttFile);
+        assertTrue(PipelineDialog.needsLlm(true, false, projectFile, emptySegments));
+
+        // stt.json 자체에 발언이 0개일 때만 LLM을 건너뛴다.
+        StageStore.saveStt(new SttResult(StageStore.CURRENT_VERSION, "whisper", List.of()), sttFile);
+        assertFalse(PipelineDialog.needsLlm(true, false, projectFile, emptySegments));
+    }
+
+    @Test
+    void detectsSavedReviewStateWhenAllRowsAreHidden() {
+        Project empty = new Project(
+                Project.CURRENT_VERSION,
+                new Project.Source("a.mp4", 1_000),
+                new Project.Meta("t", "", List.of()),
+                null, List.of(), List.of(), List.of(), List.of(), null, Map.of());
+        Project allHidden = new Project(
+                Project.CURRENT_VERSION,
+                new Project.Source("a.mp4", 1_000),
+                new Project.Meta("t", "", List.of()),
+                null, List.of(), List.of(), List.of(), List.of(1, 2), null, Map.of());
+
+        assertFalse(PipelineDialog.hasSavedReviewState(empty));
+        assertTrue(PipelineDialog.hasSavedReviewState(allHidden));
     }
 
     @Test

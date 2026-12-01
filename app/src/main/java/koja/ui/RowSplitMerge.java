@@ -17,14 +17,15 @@ import koja.core.Project.Word;
  * segIds 순서·합집합, 타임라인(startMs), 텍스트, 플래그 일관성을 유지한다.
  */
 final class RowSplitMerge {
-    /** 행 분리 대화상자에 미리 채울 초안. */
+    /** 행 분리 대화상자에 미리 채울 초안. textPreservedFromRow가 true면 부모 구간 대신 현재 행 텍스트를 보존했다. */
     record SplitPlan(
             int segSplitIndex,
             String firstKo,
             String secondKo,
             String firstJa,
             String secondJa,
-            Long secondStartMs) {}
+            Long secondStartMs,
+            boolean textPreservedFromRow) {}
 
     private RowSplitMerge() {}
 
@@ -35,16 +36,19 @@ final class RowSplitMerge {
             return splitPlanAtSegment(project, rowIndex, row.segIds().size() / 2);
         }
         if (row.kind() == RowKind.QUESTION_JA) {
-            String[] jaParts = splitTextNaturally(row.ja());
-            return new SplitPlan(0, null, null, jaParts[0], jaParts[1], null);
+            String[] jaParts = splitTextNear(row.ja(), 0.5);
+            return new SplitPlan(0, null, null, jaParts[0], jaParts[1], null, false);
         }
-        String[] koParts = splitTextNaturally(row.ko());
-        String[] jaParts = ReviewEdits.isBlank(row.ja()) ? new String[] { row.ja(), null } : splitTextNaturally(row.ja());
+        String[] koParts = splitTextNear(row.ko(), 0.5);
+        String[] jaParts = ReviewEdits.isBlank(row.ja()) ? new String[] { row.ja(), null } : splitTextNear(row.ja(), 0.5);
         Long secondStart = estimateSecondStartMs(project, row, 0, koParts[0]);
-        return new SplitPlan(0, koParts[0], koParts[1], jaParts[0], jaParts[1], secondStart);
+        return new SplitPlan(0, koParts[0], koParts[1], jaParts[0], jaParts[1], secondStart, false);
     }
 
-    /** 복수 STT 구간으로 묶인 행에서 특정 구간 경계 기준의 분리 초안을 만든다. */
+    /**
+     * 복수 STT 구간으로 묶인 행에서 특정 구간 경계 기준의 분리 초안을 만든다.
+     * 현재 행 텍스트가 부모 구간 전체 원문과 다르면(교정·일부 절 제외) 부모 원문으로 덮지 않고 현재 행 텍스트를 보존해 나눈다.
+     */
     static SplitPlan splitPlanAtSegment(Project project, int rowIndex, int segSplitIndex) {
         Row row = ReviewEdits.rowAt(project, rowIndex);
         if (row.segIds().size() < 2) {
@@ -58,31 +62,41 @@ final class RowSplitMerge {
         List<SttSegment> firstSegs = ReviewEdits.lookupSegments(project, firstSegIds);
         List<SttSegment> secondSegs = ReviewEdits.lookupSegments(project, secondSegIds);
         if (row.kind() == RowKind.QUESTION_JA) {
-            String firstJa = ReviewEdits.joinSegmentText(project, firstSegIds);
-            String secondJa = ReviewEdits.joinSegmentText(project, secondSegIds);
-            if (firstJa.isEmpty() && secondJa.isEmpty()) {
-                String[] parts = splitTextNaturally(row.ja());
-                firstJa = parts[0];
-                secondJa = parts[1];
+            String segFirstJa = ReviewEdits.joinSegmentText(project, firstSegIds);
+            String segSecondJa = ReviewEdits.joinSegmentText(project, secondSegIds);
+            String fullSegJa = joinOptionalText(segFirstJa, segSecondJa);
+            if (!ReviewEdits.isBlank(fullSegJa) && compactEquals(fullSegJa, row.ja())) {
+                return new SplitPlan(segSplitIndex, null, null, segFirstJa, segSecondJa, null, false);
             }
-            return new SplitPlan(segSplitIndex, null, null, firstJa, secondJa, null);
+            double ratio = splitRatio(segFirstJa, segSecondJa, segSplitIndex, row.segIds().size());
+            String[] parts = splitTextNear(row.ja(), ratio);
+            return new SplitPlan(segSplitIndex, null, null, parts[0], parts[1], null, true);
         }
-        String firstKo = ReviewEdits.joinSegmentKo(firstSegs);
-        String secondKo = ReviewEdits.joinSegmentKo(secondSegs);
-        if (firstKo.isEmpty() && secondKo.isEmpty()) {
-            String[] parts = splitTextNaturally(row.ko());
+        String segFirstKo = ReviewEdits.joinSegmentKo(firstSegs);
+        String segSecondKo = ReviewEdits.joinSegmentKo(secondSegs);
+        String fullSegKo = joinOptionalText(segFirstKo, segSecondKo);
+        boolean exactMatch = !ReviewEdits.isBlank(fullSegKo) && compactEquals(fullSegKo, row.ko());
+        String firstKo;
+        String secondKo;
+        if (exactMatch) {
+            firstKo = segFirstKo;
+            secondKo = segSecondKo;
+        } else {
+            double ratio = splitRatio(segFirstKo, segSecondKo, segSplitIndex, row.segIds().size());
+            String[] parts = splitTextNear(row.ko(), ratio);
             firstKo = parts[0];
             secondKo = parts[1];
         }
-        String[] jaParts = ReviewEdits.isBlank(row.ja()) ? new String[] { row.ja(), null } : splitTextNaturally(row.ja());
+        double jaRatio = splitRatio(firstKo, secondKo, segSplitIndex, row.segIds().size());
+        String[] jaParts = ReviewEdits.isBlank(row.ja()) ? new String[] { row.ja(), null } : splitTextNear(row.ja(), jaRatio);
         Long secondStart = secondSegs.isEmpty() ? row.startMs() : ReviewEdits.firstKoStartMs(secondSegs);
-        return new SplitPlan(segSplitIndex, firstKo, secondKo, jaParts[0], jaParts[1], secondStart);
+        return new SplitPlan(segSplitIndex, firstKo, secondKo, jaParts[0], jaParts[1], secondStart, !exactMatch);
     }
 
     /**
      * 선택한 행을 앞·뒤 두 행으로 나눈다.
      * 복수 구간 행이면 segSplitIndex로 segIds를 나누고 뒤 행 시각은 뒤 첫 구간 STT 단어 시각에서 가져온다.
-     * 단일 구간(또는 구간 없음) 행이면 두 행이 원래 segIds를 공유하며, STT 단어 경계가 맞으면 뒤 행 시각을 맞춘다.
+     * 단일 구간(또는 구간 없음) 행이면 두 행이 원래 segIds를 공유하며, 현재 행 startMs의 단어부터 세어 뒤 행 시각을 맞춘다.
      */
     static Project splitRow(
             Project project,
@@ -195,29 +209,72 @@ final class RowSplitMerge {
         return row.startMs();
     }
 
-    /** 단일 구간에서 앞쪽 텍스트에 해당하는 STT 단어를 건너뛰고 뒤쪽 첫 단어 시각을 찾는다. */
-    private static Long wordStartAfterPrefix(SttSegment seg, String firstKo, Long fallback) {
+    /**
+     * 단일 구간에서 현재 행 시작 시각(rowStartMs)에 해당하는 단어부터 앞쪽 텍스트 글자 수를 세어 뒤쪽 첫 단어 시각을 찾는다.
+     * 구조화·이전 분리로 구간 중간부터 시작하는 행도 정확한 단어 경계를 잡는다(D-040).
+     */
+    private static Long wordStartAfterPrefix(SttSegment seg, String firstKo, Long rowStartMs) {
         if (ReviewEdits.isBlank(firstKo)) {
-            return fallback;
+            return rowStartMs;
         }
         List<Word> words = ReviewEdits.koWords(seg);
         if (words.size() < 2) {
-            return fallback;
+            return rowStartMs;
         }
         int targetLen = compactLength(firstKo);
         if (targetLen <= 0) {
-            return fallback;
+            return rowStartMs;
+        }
+        int startIdx = 0;
+        if (rowStartMs != null) {
+            startIdx = words.size();
+            for (int i = 0; i < words.size(); i++) {
+                if (words.get(i).startMs() >= rowStartMs) {
+                    startIdx = i;
+                    break;
+                }
+            }
+        }
+        if (startIdx >= words.size() - 1) {
+            return rowStartMs;
         }
         int seen = 0;
-        for (int i = 0; i < words.size() - 1; i++) {
+        for (int i = startIdx; i < words.size() - 1; i++) {
             seen += compactLength(words.get(i).text());
             if (seen >= targetLen) {
                 long candidate = words.get(i + 1).startMs();
-                long floor = fallback == null ? seg.startMs() : Math.max(seg.startMs(), fallback);
+                long floor = rowStartMs == null ? seg.startMs() : Math.max(seg.startMs(), rowStartMs);
                 return Math.min(seg.endMs(), Math.max(floor, candidate));
             }
         }
-        return fallback;
+        return rowStartMs;
+    }
+
+    private static double splitRatio(String left, String right, int segSplitIndex, int segCount) {
+        int l = compactLength(left);
+        int r = compactLength(right);
+        if (l + r > 0) {
+            return (double) l / (l + r);
+        }
+        return (double) segSplitIndex / segCount;
+    }
+
+    private static boolean compactEquals(String a, String b) {
+        return compactString(a).equals(compactString(b));
+    }
+
+    private static String compactString(String text) {
+        if (text == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(text.length());
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (!Character.isWhitespace(c)) {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 
     private static int compactLength(String text) {
@@ -233,7 +290,7 @@ final class RowSplitMerge {
         return count;
     }
 
-    private static String[] splitTextNaturally(String raw) {
+    private static String[] splitTextNear(String raw, double ratio) {
         if (raw == null || raw.isBlank()) {
             return new String[] { "", "" };
         }
@@ -241,15 +298,15 @@ final class RowSplitMerge {
         if (text.length() < 2) {
             return new String[] { text, "" };
         }
-        int mid = text.length() / 2;
+        int target = Math.max(1, Math.min(text.length() - 1, (int) Math.round(text.length() * ratio)));
         int bestSentence = -1;
         int bestSentenceDist = Integer.MAX_VALUE;
         for (int i = 1; i < text.length() - 1; i++) {
             char c = text.charAt(i);
             if ((c == '.' || c == '?' || c == '!' || c == '。' || c == '？' || c == '！')
-                    && Math.abs(i + 1 - mid) < bestSentenceDist) {
+                    && Math.abs(i + 1 - target) < bestSentenceDist) {
                 bestSentence = i + 1;
-                bestSentenceDist = Math.abs(i + 1 - mid);
+                bestSentenceDist = Math.abs(i + 1 - target);
             }
         }
         if (bestSentence > 0) {
@@ -258,12 +315,12 @@ final class RowSplitMerge {
         int bestSpace = -1;
         int bestSpaceDist = Integer.MAX_VALUE;
         for (int i = 1; i < text.length() - 1; i++) {
-            if (Character.isWhitespace(text.charAt(i)) && Math.abs(i - mid) < bestSpaceDist) {
+            if (Character.isWhitespace(text.charAt(i)) && Math.abs(i - target) < bestSpaceDist) {
                 bestSpace = i;
-                bestSpaceDist = Math.abs(i - mid);
+                bestSpaceDist = Math.abs(i - target);
             }
         }
-        int cut = bestSpace > 0 ? bestSpace : mid;
+        int cut = bestSpace > 0 ? bestSpace : target;
         return new String[] { text.substring(0, cut).trim(), text.substring(cut).trim() };
     }
 

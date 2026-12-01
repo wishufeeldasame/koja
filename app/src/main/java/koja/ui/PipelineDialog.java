@@ -27,6 +27,7 @@ import javafx.stage.Window;
 import koja.core.Project;
 import koja.core.ProjectFiles;
 import koja.core.ProjectStore;
+import koja.core.StageStore;
 import koja.engine.LlamaModel;
 import koja.engine.LlamaServerClient;
 import koja.engine.LlmClient;
@@ -74,9 +75,10 @@ final class PipelineDialog {
             alert(owner, Alert.AlertType.ERROR, "처리할 수 없습니다", "가져오기로 만든 프로젝트가 아닙니다. 파일 → 가져오기로 영상을 가져오세요.");
             return;
         }
-        // 저장한 검수 내용도 행을 새로 만들면 사라진다. 저장 안 한 편집 확인과 별개로 묻는다.
-        if (!project.rows().isEmpty() && rebuildsRows && !confirm(owner, "행 다시 만들기",
-                "저장된 행 " + project.rows().size() + "개(검수한 내용 포함)를 구조화 결과로 새로 만듭니다. 계속할까요?")) {
+        // 저장한 검수 내용(행 또는 숨긴 구간 선택)도 행을 새로 만들면 사라진다. 저장 안 한 편집 확인과 별개로 묻는다.
+        if (hasSavedReviewState(project) && rebuildsRows && !confirm(owner, "행 다시 만들기",
+                "저장된 검수 내용(행 " + project.rows().size() + "개, 숨긴 구간 " + project.ignoredSegIds().size()
+                        + "개)을 구조화 결과로 새로 만듭니다. 계속할까요?")) {
             return;
         }
         // 모델 다운로드를 시작하기 전에 오디오 존재를 먼저 본다(더미 프로젝트 등).
@@ -90,8 +92,8 @@ final class PipelineDialog {
             alert(owner, Alert.AlertType.WARNING, "설정 기본값 사용", settingsResult.warning());
         }
         LlamaModel llmModel = SettingsDialog.resolveModel(settingsResult.settings());
-        // STT가 이미 끝나고 발언 구간이 비어 있으면 Pipeline이 LLM을 열지 않으므로(D-074) 모델·엔진도 받지 않는다.
-        boolean needLlm = needsLlm(rebuildsRows, stt, project);
+        // STT 완료 후 화자 구분 중 취소하면 project.sttSegments는 아직 비어 있으므로 stt.json까지 확인한다(D-074·D-082).
+        boolean needLlm = needsLlm(rebuildsRows, stt, projectFile, project);
 
         Path modelsDir;
         Path enginesDir;
@@ -216,8 +218,27 @@ final class PipelineDialog {
         worker.start();
     }
 
-    static boolean needsLlm(boolean rebuildsRows, boolean sttPending, Project project) {
-        return rebuildsRows && (sttPending || !project.sttSegments().isEmpty());
+    static boolean hasSavedReviewState(Project project) {
+        return !project.rows().isEmpty() || !project.ignoredSegIds().isEmpty();
+    }
+
+    static boolean needsLlm(boolean rebuildsRows, boolean sttPending, Path projectFile, Project project) {
+        if (!rebuildsRows) {
+            return false;
+        }
+        if (sttPending || !project.sttSegments().isEmpty()) {
+            return true;
+        }
+        Path sttFile = projectFile.toAbsolutePath().resolveSibling(ProjectFiles.STT);
+        if (!Files.isRegularFile(sttFile)) {
+            return true;
+        }
+        try {
+            return !StageStore.loadStt(sttFile).segments().isEmpty();
+        } catch (IOException e) {
+            // stt.json이 손상됐으면 Pipeline.run이 오류를 보고하도록 LLM 필요로 둔다.
+            return true;
+        }
     }
 
     static List<ModelSpec> missingModels(

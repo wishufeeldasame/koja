@@ -78,14 +78,16 @@ final class RowSplitDialog {
                 secondKoField.setText(plan.secondKo() == null ? "" : plan.secondKo());
                 firstJaField.setText(plan.firstJa() == null ? "" : plan.firstJa());
                 secondJaField.setText(plan.secondJa() == null ? "" : plan.secondJa());
-                updateTimePreview(timePreview, questionJa, row.startMs(), plan.secondStartMs());
+                updateTimePreview(timePreview, questionJa, row.startMs(), plan.secondStartMs(),
+                        plan.textPreservedFromRow());
             });
             HBox segRow = new HBox(8, new Label("STT 구간 분리 지점"), segSplitBox);
             segRow.setAlignment(Pos.CENTER_LEFT);
             content.getChildren().add(segRow);
         }
 
-        updateTimePreview(timePreview, questionJa, row.startMs(), initial.secondStartMs());
+        updateTimePreview(timePreview, questionJa, row.startMs(), initial.secondStartMs(),
+                initial.textPreservedFromRow());
 
         if (questionJa) {
             content.getChildren().addAll(
@@ -147,11 +149,13 @@ final class RowSplitDialog {
         return Optional.ofNullable(result[0]);
     }
 
-    private static void updateTimePreview(Label label, boolean questionJa, Long firstStart, Long secondStart) {
+    private static void updateTimePreview(
+            Label label, boolean questionJa, Long firstStart, Long secondStart, boolean textPreservedFromRow) {
+        String suffix = textPreservedFromRow ? "\n현재 행의 편집·구조화 텍스트를 유지해 나눴습니다. 앞·뒤 내용을 확인하세요." : "";
         if (questionJa) {
-            label.setText("일본어 질문(QUESTION_JA) 행은 타임라인과 화자가 비워집니다.");
+            label.setText("일본어 질문(QUESTION_JA) 행은 타임라인과 화자가 비워집니다." + suffix);
             return;
         }
-        label.setText("앞 행 시각: " + Timecode.format(firstStart) + "  ·  뒤 행 시각: " + Timecode.format(secondStart));
+        label.setText("앞 행 시각: " + Timecode.format(firstStart) + "  ·  뒤 행 시각: " + Timecode.format(secondStart) + suffix);
     }
 }

@@ -2,7 +2,7 @@ package koja.ui;
 
 import java.util.List;
 import java.util.Map;
-import java.util.function.IntConsumer;
+import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 import javafx.beans.property.ReadOnlyStringWrapper;
 import javafx.collections.FXCollections;
@@ -18,20 +18,20 @@ import javafx.scene.control.TitledPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
-import koja.core.Project.SttSegment;
 import koja.core.Timecode;
+import koja.ui.ReviewEdits.HiddenItem;
 
 /**
- * D-033 숨긴 구간(ignoredSegIds) 접기/펼치기 패널.
- * 기본 상태는 접혀 있으며, 펼쳐서 구간을 확인하거나 LINE 행으로 되살릴 수 있다.
+ * D-033·D-073 숨긴 구간(project.ignoredSegIds 및 rows.json ignoredUnitIds) 접기/펼치기 패널.
+ * 기본 상태는 접혀 있으며, 펼쳐서 구간·일부 절을 확인하거나 LINE 행으로 되살릴 수 있다.
  */
 final class HiddenSegmentsPane extends TitledPane {
-    private final ObservableList<SttSegment> items = FXCollections.observableArrayList();
-    private final TableView<SttSegment> table = new TableView<>(items);
+    private final ObservableList<HiddenItem> items = FXCollections.observableArrayList();
+    private final TableView<HiddenItem> table = new TableView<>(items);
     private final Button restoreButton = new Button("선택 구간 행으로 되살리기");
     private Map<String, String> speakerNames = Map.of();
 
-    HiddenSegmentsPane(LongConsumer onSeek, IntConsumer onRestore) {
+    HiddenSegmentsPane(LongConsumer onSeek, Consumer<HiddenItem> onRestore) {
         setText("숨긴 구간 (0개)");
         setExpanded(false);
         setAnimated(false);
@@ -41,17 +41,22 @@ final class HiddenSegmentsPane extends TitledPane {
         table.setMinHeight(110);
         table.setMaxHeight(220);
 
-        TableColumn<SttSegment, String> timeCol = new TableColumn<>("시간");
+        TableColumn<HiddenItem, String> timeCol = new TableColumn<>("시간");
         timeCol.setPrefWidth(115);
         timeCol.setSortable(false);
         timeCol.setCellValueFactory(c -> {
-            SttSegment seg = c.getValue();
-            String span = Timecode.format(ReviewEdits.segmentStartMs(seg)) + " ~ " + Timecode.format(seg.endMs());
+            HiddenItem item = c.getValue();
+            String span = Timecode.format(item.displayStartMs()) + " ~ " + Timecode.format(item.endMs());
             return new ReadOnlyStringWrapper(span);
         });
 
-        TableColumn<SttSegment, String> speakerCol = new TableColumn<>("화자");
-        speakerCol.setPrefWidth(110);
+        TableColumn<HiddenItem, String> scopeCol = new TableColumn<>("범위");
+        scopeCol.setPrefWidth(72);
+        scopeCol.setSortable(false);
+        scopeCol.setCellValueFactory(c -> new ReadOnlyStringWrapper(c.getValue().isUnit() ? "일부 절" : "전체 구간"));
+
+        TableColumn<HiddenItem, String> speakerCol = new TableColumn<>("화자");
+        speakerCol.setPrefWidth(105);
         speakerCol.setSortable(false);
         speakerCol.setCellValueFactory(c -> {
             String id = c.getValue().speakerId();
@@ -59,28 +64,28 @@ final class HiddenSegmentsPane extends TitledPane {
             return new ReadOnlyStringWrapper(name);
         });
 
-        TableColumn<SttSegment, String> langCol = new TableColumn<>("언어");
-        langCol.setPrefWidth(55);
+        TableColumn<HiddenItem, String> langCol = new TableColumn<>("언어");
+        langCol.setPrefWidth(50);
         langCol.setSortable(false);
         langCol.setCellValueFactory(c -> new ReadOnlyStringWrapper(
                 c.getValue().lang() == null ? "" : c.getValue().lang()));
 
-        TableColumn<SttSegment, String> textCol = new TableColumn<>("원문 / 한국어 후보");
-        textCol.setPrefWidth(420);
+        TableColumn<HiddenItem, String> textCol = new TableColumn<>("원문 / 한국어 후보");
+        textCol.setPrefWidth(390);
         textCol.setSortable(false);
-        textCol.setCellValueFactory(c -> new ReadOnlyStringWrapper(formatSegmentText(c.getValue())));
+        textCol.setCellValueFactory(c -> new ReadOnlyStringWrapper(formatItemText(c.getValue())));
 
-        table.getColumns().addAll(List.of(timeCol, speakerCol, langCol, textCol));
+        table.getColumns().addAll(List.of(timeCol, scopeCol, speakerCol, langCol, textCol));
         table.setRowFactory(t -> {
-            TableRow<SttSegment> row = new TableRow<>();
+            TableRow<HiddenItem> row = new TableRow<>();
             row.setOnMouseClicked(e -> {
                 if (row.isEmpty()) {
                     return;
                 }
-                SttSegment seg = row.getItem();
-                onSeek.accept(ReviewEdits.segmentStartMs(seg));
+                HiddenItem item = row.getItem();
+                onSeek.accept(item.displayStartMs());
                 if (e.getClickCount() == 2) {
-                    onRestore.accept(seg.id());
+                    onRestore.accept(item);
                 }
             });
             return row;
@@ -90,9 +95,9 @@ final class HiddenSegmentsPane extends TitledPane {
         table.getSelectionModel().selectedItemProperty().addListener((obs, old, sel) ->
                 restoreButton.setDisable(sel == null));
         restoreButton.setOnAction(e -> {
-            SttSegment selected = table.getSelectionModel().getSelectedItem();
+            HiddenItem selected = table.getSelectionModel().getSelectedItem();
             if (selected != null) {
-                onRestore.accept(selected.id());
+                onRestore.accept(selected);
             }
         });
 
@@ -107,17 +112,18 @@ final class HiddenSegmentsPane extends TitledPane {
         setContent(content);
     }
 
-    void update(List<SttSegment> segments, Map<String, String> speakerNames) {
+    void update(List<HiddenItem> hiddenItems, Map<String, String> speakerNames) {
         this.speakerNames = speakerNames;
-        items.setAll(segments);
+        items.setAll(hiddenItems);
         table.refresh();
-        setText("숨긴 구간 (" + segments.size() + "개)");
+        setText("숨긴 구간 (" + hiddenItems.size() + "개)");
     }
 
-    private static String formatSegmentText(SttSegment seg) {
-        String text = seg.text() == null ? "" : seg.text();
-        if (!"ko".equals(seg.lang()) && seg.ko() != null && seg.ko().text() != null && !seg.ko().text().isBlank()) {
-            return text + "  [한국어 후보: " + seg.ko().text() + "]";
+    private static String formatItemText(HiddenItem item) {
+        String text = item.text() == null ? "" : item.text();
+        if (!"ko".equals(item.lang()) && item.ko() != null
+                && item.ko().text() != null && !item.ko().text().isBlank()) {
+            return text + "  [한국어 후보: " + item.ko().text() + "]";
         }
         return text;
     }
