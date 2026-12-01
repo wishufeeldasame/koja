@@ -1,127 +1,216 @@
 package koja.ui;
 
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.function.BiFunction;
+import java.util.Objects;
 import java.util.function.Function;
-import java.util.stream.Collectors;
+import javafx.beans.property.ReadOnlyObjectWrapper;
 import javafx.beans.property.ReadOnlyStringWrapper;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
 import javafx.geometry.Insets;
+import javafx.geometry.Orientation;
 import javafx.geometry.Pos;
 import javafx.scene.control.Button;
+import javafx.scene.control.ComboBox;
+import javafx.scene.control.ContextMenu;
 import javafx.scene.control.Label;
+import javafx.scene.control.MenuButton;
+import javafx.scene.control.MenuItem;
+import javafx.scene.control.Separator;
+import javafx.scene.control.SeparatorMenuItem;
 import javafx.scene.control.SplitPane;
+import javafx.scene.control.TableCell;
 import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableRow;
 import javafx.scene.control.TableView;
-import javafx.scene.control.TableCell;
-import javafx.scene.control.TextField;
-import javafx.scene.input.KeyCode;
-import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.HBox;
-import javafx.scene.layout.StackPane;
-import javafx.scene.media.Media;
-import javafx.scene.media.MediaException;
-import javafx.scene.media.MediaPlayer;
-import javafx.scene.media.MediaView;
-import javafx.util.Duration;
+import javafx.scene.layout.Priority;
+import javafx.scene.layout.VBox;
+import javafx.util.StringConverter;
 import koja.core.Project;
+import koja.core.Project.Flag;
 import koja.core.Project.Row;
+import koja.core.Project.RowKind;
+import koja.core.Project.VideoType;
 import koja.core.ProjectFiles;
 import koja.core.Timecode;
 
-/** 검수 화면: 왼쪽 영상, 오른쪽 행 표. 행을 누르면 그 시간으로 영상이 이동한다. */
+/** 검수 화면: 왼쪽 영상, 오른쪽 행 표·편집 도구·숨긴 구간(D-033). 행을 누르면 그 시간으로 영상이 이동한다. */
 final class ReviewView extends SplitPane {
     private final ObservableList<Row> rows = FXCollections.observableArrayList();
     private final TableView<Row> table = new TableView<>(rows);
-    private final MediaView mediaView = new MediaView();
-    private final Label videoMessage = new Label("파일 > 열기로 project.json을 여세요");
-    private final Label timeLabel = new Label(Timecode.format(0L));
-    private final Button playButton = new Button("재생");
+    private final VideoPlayerPane player = new VideoPlayerPane();
+
+    private final ComboBox<VideoType> videoTypeBox = new ComboBox<>();
+    private final Button speakersButton = new Button("화자 편집…");
+    private final Button splitButton = new Button("분리…");
+    private final Button mergeButton = new Button("아래와 병합");
+    private final Button hideButton = new Button("숨기기");
+    private final MenuButton flagMenu = new MenuButton("플래그");
+    private final MenuItem toggleSpeakerFlagItem = new MenuItem("화자 확인 토글");
+    private final MenuItem toggleTextFlagItem = new MenuItem("내용 확인 토글");
+    private final MenuItem clearFlagsItem = new MenuItem("플래그 모두 해제");
+    private final HiddenSegmentsPane hiddenPane;
 
     private Project project;
     private Path file;
     private Map<String, String> speakerNames = Map.of();
     private boolean dirty;
-    private EditCell activeCell;
+    private boolean syncing;
+    private ReviewCells.EditCell activeCell;
 
     ReviewView() {
-        StackPane screen = new StackPane(mediaView, videoMessage);
-        screen.setMinSize(0, 0);
-        screen.setStyle("-fx-background-color: black;");
-        videoMessage.setStyle("-fx-text-fill: white;");
-        videoMessage.setWrapText(true);
-        mediaView.setPreserveRatio(true);
-        mediaView.fitWidthProperty().bind(screen.widthProperty());
-        mediaView.fitHeightProperty().bind(screen.heightProperty());
+        HBox toolbar = buildToolbar();
+        configureTable();
+        hiddenPane = new HiddenSegmentsPane(player::seek, this::restoreIgnored);
 
-        playButton.setDisable(true);
-        playButton.setOnAction(e -> togglePlay());
-        HBox controls = new HBox(8, playButton, timeLabel);
-        controls.setAlignment(Pos.CENTER_LEFT);
-        controls.setPadding(new Insets(6));
-        BorderPane player = new BorderPane(screen, null, null, controls, null);
+        VBox right = new VBox(4, toolbar, table, hiddenPane);
+        VBox.setVgrow(table, Priority.ALWAYS);
 
-        table.setEditable(true);
-        table.setPlaceholder(new Label("행이 없습니다"));
-        table.getColumns().add(column("시간", 70, r -> Timecode.format(r.startMs())));
-        table.getColumns().add(column("종류", 110, r -> r.kind().name()));
-        table.getColumns().add(column("화자", 110, r -> r.speakerId() == null ? ""
-                : speakerNames.getOrDefault(r.speakerId(), r.speakerId())));
-        table.getColumns().add(textColumn("한국어", 300, Row::ko, (r, v) -> new Row(
-                r.id(), r.kind(), r.startMs(), r.speakerId(), v, r.ja(), r.segIds(), r.flags())));
-        table.getColumns().add(textColumn("일본어", 300, Row::ja, (r, v) -> new Row(
-                r.id(), r.kind(), r.startMs(), r.speakerId(), r.ko(), v, r.segIds(), r.flags())));
-        table.getColumns().add(column("플래그", 180, r -> r.flags().stream()
-                .map(Enum::name).collect(Collectors.joining(", "))));
-        // 선택 변경이 아니라 클릭에 반응한다. 셀 편집 후 행이 교체될 때 영상이 다시 튀지 않게 하려고.
-        table.setRowFactory(t -> {
-            TableRow<Row> row = new TableRow<>();
-            row.setOnMouseClicked(e -> {
-                if (!row.isEmpty()) {
-                    seek(row.getItem().startMs());
-                }
-            });
-            return row;
+        getItems().addAll(player, right);
+        setDividerPositions(0.38);
+        updateActionButtons();
+    }
+
+    private HBox buildToolbar() {
+        videoTypeBox.getItems().add(null);
+        videoTypeBox.getItems().addAll(VideoType.values());
+        videoTypeBox.setConverter(new StringConverter<>() {
+            @Override
+            public String toString(VideoType type) {
+                return ReviewCells.videoTypeLabel(type);
+            }
+
+            @Override
+            public VideoType fromString(String s) {
+                return null;
+            }
+        });
+        videoTypeBox.setDisable(true);
+        videoTypeBox.setOnAction(e -> {
+            if (syncing || project == null) {
+                return;
+            }
+            VideoType chosen = videoTypeBox.getValue();
+            if (!Objects.equals(chosen, project.videoType())) {
+                commitActiveEdit();
+                applyEdit(ReviewEdits.setVideoType(project, chosen), selectedRowIndex());
+            }
         });
 
-        getItems().addAll(player, table);
-        setDividerPositions(0.4);
+        speakersButton.setDisable(true);
+        speakersButton.setOnAction(e -> editSpeakers());
+        splitButton.setOnAction(e -> splitSelected());
+        mergeButton.setOnAction(e -> mergeSelected());
+        hideButton.setOnAction(e -> hideSelected());
+
+        toggleSpeakerFlagItem.setOnAction(e -> toggleSelectedFlag(Flag.SPEAKER_UNSURE));
+        toggleTextFlagItem.setOnAction(e -> toggleSelectedFlag(Flag.TEXT_UNSURE));
+        clearFlagsItem.setOnAction(e -> clearSelectedFlags());
+        flagMenu.getItems().addAll(toggleSpeakerFlagItem, toggleTextFlagItem, new SeparatorMenuItem(), clearFlagsItem);
+
+        HBox bar = new HBox(6,
+                new Label("영상 유형"), videoTypeBox,
+                new Separator(Orientation.VERTICAL),
+                speakersButton,
+                new Separator(Orientation.VERTICAL),
+                splitButton, mergeButton, hideButton, flagMenu);
+        bar.setAlignment(Pos.CENTER_LEFT);
+        bar.setPadding(new Insets(6, 8, 4, 8));
+        return bar;
+    }
+
+    private void configureTable() {
+        table.setEditable(true);
+        table.setPlaceholder(new Label("행이 없습니다"));
+        table.getColumns().addAll(List.of(
+                column("시간", 68, r -> Timecode.format(r.startMs())),
+                kindColumn(),
+                speakerColumn(),
+                textColumn("한국어", 270, r -> r.kind() == RowKind.QUESTION_JA ? "" : nullToEmpty(r.ko()), true),
+                textColumn("일본어", 270, r -> nullToEmpty(r.ja()), false),
+                flagColumn()));
+
+        table.getSelectionModel().selectedIndexProperty().addListener((obs, oldIdx, newIdx) -> updateActionButtons());
+        // 선택 변경이 아니라 클릭에 반응한다. 셀 편집 후 행이 교체될 때 영상이 다시 튀지 않게 하려고.
+        table.setRowFactory(t -> {
+            TableRow<Row> row = new TableRow<>() {
+                @Override
+                protected void updateItem(Row item, boolean empty) {
+                    super.updateItem(item, empty);
+                    ReviewCells.applyRowStyle(this, item, empty);
+                }
+            };
+            row.selectedProperty().addListener((obs, was, sel) ->
+                    ReviewCells.applyRowStyle(row, row.getItem(), row.isEmpty()));
+            row.setOnMouseClicked(e -> {
+                if (!row.isEmpty()) {
+                    player.seek(row.getItem().startMs());
+                }
+            });
+            row.setContextMenu(buildRowContextMenu(row));
+            return row;
+        });
+    }
+
+    private ContextMenu buildRowContextMenu(TableRow<Row> row) {
+        MenuItem toggleSpeaker = new MenuItem("화자 확인(SPEAKER_UNSURE) 토글");
+        MenuItem toggleText = new MenuItem("내용 확인(TEXT_UNSURE) 토글");
+        MenuItem clearAll = new MenuItem("플래그 모두 해제");
+        MenuItem split = new MenuItem("행 분리…");
+        MenuItem merge = new MenuItem("아래 행과 병합");
+        MenuItem hide = new MenuItem("숨긴 구간으로 이동");
+
+        ContextMenu menu = new ContextMenu(
+                toggleSpeaker, toggleText, clearAll,
+                new SeparatorMenuItem(),
+                split, merge, hide);
+        menu.setOnShowing(e -> {
+            if (row.isEmpty() || project == null) {
+                menu.hide();
+                return;
+            }
+            int idx = row.getIndex();
+            Row item = row.getItem();
+            table.getSelectionModel().select(idx);
+            toggleSpeaker.setDisable(item.kind() == RowKind.QUESTION_JA);
+            clearAll.setDisable(item.flags().isEmpty());
+            boolean canMergeNext = idx + 1 < project.rows().size()
+                    && RowSplitMerge.canMerge(item, project.rows().get(idx + 1));
+            merge.setDisable(!canMergeNext);
+        });
+        toggleSpeaker.setOnAction(e -> toggleSelectedFlag(Flag.SPEAKER_UNSURE));
+        toggleText.setOnAction(e -> toggleSelectedFlag(Flag.TEXT_UNSURE));
+        clearAll.setOnAction(e -> clearSelectedFlags());
+        split.setOnAction(e -> splitSelected());
+        merge.setOnAction(e -> mergeSelected());
+        hide.setOnAction(e -> hideSelected());
+        return menu;
     }
 
     /** 실패할 수 있는 준비를 먼저 끝낸다. 도중에 예외가 나면 이전 프로젝트와 저장 대상이 그대로 남는다. */
     void show(Project project, Path file) {
-        Map<String, String> names = new HashMap<>();
-        project.speakers().forEach(s -> names.putIfAbsent(s.id(), s.name()));
         Path video = ProjectFiles.playbackVideo(file, project);
         this.project = project;
         this.file = file;
-        speakerNames = names;
-        rows.setAll(project.rows());
-        dirty = false;
-        loadVideo(video);
+        this.dirty = false;
+        syncViewFromProject(-1);
+        player.load(video);
     }
 
     /** 편집 중인 셀이 있으면 그 입력을 반영한다. 저장·버림 확인 전에 부른다. */
     void commitActiveEdit() {
-        if (activeCell != null && activeCell.isEditing()) {
-            activeCell.commitEdit(activeCell.field.getText());
+        if (activeCell != null) {
+            activeCell.commitCurrentText();
         }
     }
 
-    /** 편집한 행을 반영한 프로젝트. 열린 프로젝트가 없으면 null. */
+    /** 편집 내용이 반영된 현재 프로젝트. 열린 프로젝트가 없으면 null. */
     Project edited() {
-        if (project == null) {
-            return null;
-        }
-        Project p = project;
-        return new Project(p.version(), p.source(), p.meta(), p.videoType(), p.speakers(), p.sttSegments(),
-                List.copyOf(rows), p.ignoredSegIds(), p.glossary(), p.stages());
+        return project;
     }
 
     Path file() {
@@ -133,66 +222,133 @@ final class ReviewView extends SplitPane {
     }
 
     void markSaved(Project saved) {
-        project = saved;
-        dirty = false;
+        this.project = saved;
+        this.dirty = false;
+        syncViewFromProject(selectedRowIndex());
     }
 
     void dispose() {
-        MediaPlayer old = mediaView.getMediaPlayer();
-        if (old != null) {
-            old.dispose();
-            mediaView.setMediaPlayer(null);
-        }
-        playButton.setDisable(true);
+        player.dispose();
     }
 
-    private void loadVideo(Path video) {
-        dispose();
-        timeLabel.setText(Timecode.format(0L));
-        if (!Files.isRegularFile(video)) {
-            videoMessage.setText("영상 파일이 없습니다: " + video);
+    private void applyEdit(Project next, int selectIndex) {
+        if (next == project || Objects.equals(next, project)) {
             return;
         }
-        MediaPlayer player;
+        this.project = next;
+        this.dirty = true;
+        syncViewFromProject(selectIndex);
+    }
+
+    private void syncViewFromProject(int selectIndex) {
+        syncing = true;
         try {
-            player = new MediaPlayer(new Media(video.toUri().toString()));
-        } catch (MediaException e) {
-            videoMessage.setText("재생할 수 없는 영상입니다: " + video + "\n" + e.getMessage());
-            return;
-        }
-        videoMessage.setText("");
-        player.setOnReady(() -> playButton.setDisable(false));
-        player.setOnError(() -> videoMessage.setText("영상 오류: " + player.getError().getMessage()));
-        player.setOnPlaying(() -> playButton.setText("일시정지"));
-        player.setOnPaused(() -> playButton.setText("재생"));
-        player.setOnEndOfMedia(() -> {
-            player.pause();
-            playButton.setText("재생");
-        });
-        player.currentTimeProperty().addListener((obs, old, now) ->
-                timeLabel.setText(Timecode.format((long) now.toMillis())));
-        mediaView.setMediaPlayer(player);
-    }
+            Map<String, String> names = new HashMap<>();
+            project.speakers().forEach(s -> names.putIfAbsent(s.id(), s.name()));
+            this.speakerNames = names;
 
-    private void togglePlay() {
-        MediaPlayer player = mediaView.getMediaPlayer();
-        if (player == null) {
-            return;
-        }
-        if (player.getStatus() == MediaPlayer.Status.PLAYING) {
-            player.pause();
-        } else {
-            player.play();
+            videoTypeBox.setDisable(false);
+            videoTypeBox.setValue(project.videoType());
+
+            long unconfirmed = project.speakers().stream().filter(s -> !s.confirmed()).count();
+            speakersButton.setDisable(false);
+            speakersButton.setText(unconfirmed > 0 ? "화자 편집… (미확인 " + unconfirmed + ")" : "화자 편집…");
+
+            rows.setAll(project.rows());
+            table.refresh();
+            if (selectIndex >= 0 && !rows.isEmpty()) {
+                table.getSelectionModel().select(Math.min(selectIndex, rows.size() - 1));
+            }
+            hiddenPane.update(ReviewEdits.ignoredSegments(project), speakerNames);
+            updateActionButtons();
+        } finally {
+            syncing = false;
         }
     }
 
-    private void seek(Long ms) {
-        MediaPlayer player = mediaView.getMediaPlayer();
-        if (player != null && ms != null) {
-            player.seek(Duration.millis(ms));
-            // 첫 재생 전에는 seek가 currentTime을 갱신하지 않는다.
-            timeLabel.setText(Timecode.format(ms));
+    private void updateActionButtons() {
+        int idx = selectedRowIndex();
+        boolean hasSelection = project != null && idx >= 0 && idx < project.rows().size();
+        splitButton.setDisable(!hasSelection);
+        hideButton.setDisable(!hasSelection);
+        flagMenu.setDisable(!hasSelection);
+        boolean canMerge = hasSelection && idx + 1 < project.rows().size()
+                && RowSplitMerge.canMerge(project.rows().get(idx), project.rows().get(idx + 1));
+        mergeButton.setDisable(!canMerge);
+        if (hasSelection) {
+            Row selected = project.rows().get(idx);
+            toggleSpeakerFlagItem.setDisable(selected.kind() == RowKind.QUESTION_JA);
+            clearFlagsItem.setDisable(selected.flags().isEmpty());
         }
+    }
+
+    private int selectedRowIndex() {
+        return table.getSelectionModel().getSelectedIndex();
+    }
+
+    private void editSpeakers() {
+        if (project == null) {
+            return;
+        }
+        commitActiveEdit();
+        SpeakerDialog.show(getScene().getWindow(), project)
+                .ifPresent(updated -> applyEdit(updated, selectedRowIndex()));
+    }
+
+    private void splitSelected() {
+        int idx = selectedRowIndex();
+        if (project == null || idx < 0 || idx >= project.rows().size()) {
+            return;
+        }
+        commitActiveEdit();
+        RowSplitDialog.show(getScene().getWindow(), project, idx)
+                .ifPresent(updated -> applyEdit(updated, idx));
+    }
+
+    private void mergeSelected() {
+        int idx = selectedRowIndex();
+        if (project == null || idx < 0 || idx + 1 >= project.rows().size()) {
+            return;
+        }
+        commitActiveEdit();
+        if (RowSplitMerge.canMerge(project.rows().get(idx), project.rows().get(idx + 1))) {
+            applyEdit(RowSplitMerge.mergeRows(project, idx), idx);
+        }
+    }
+
+    private void hideSelected() {
+        int idx = selectedRowIndex();
+        if (project == null || idx < 0 || idx >= project.rows().size()) {
+            return;
+        }
+        commitActiveEdit();
+        applyEdit(ReviewEdits.hideRow(project, idx), idx);
+    }
+
+    private void restoreIgnored(int segId) {
+        if (project == null) {
+            return;
+        }
+        commitActiveEdit();
+        applyEdit(ReviewEdits.restoreIgnoredSegment(project, segId), selectedRowIndex());
+    }
+
+    private void toggleSelectedFlag(Flag flag) {
+        int idx = selectedRowIndex();
+        if (project == null || idx < 0 || idx >= project.rows().size()) {
+            return;
+        }
+        commitActiveEdit();
+        applyEdit(ReviewEdits.toggleFlag(project, idx, flag), idx);
+    }
+
+    private void clearSelectedFlags() {
+        int idx = selectedRowIndex();
+        if (project == null || idx < 0 || idx >= project.rows().size()) {
+            return;
+        }
+        commitActiveEdit();
+        applyEdit(ReviewEdits.clearAllFlags(project, idx), idx);
     }
 
     private static TableColumn<Row, String> column(String title, double width, Function<Row, String> value) {
@@ -205,81 +361,87 @@ final class ReviewView extends SplitPane {
         return col;
     }
 
-    private TableColumn<Row, String> textColumn(
-            String title, double width, Function<Row, String> value, BiFunction<Row, String, Row> update) {
-        TableColumn<Row, String> col = column(title, width, value);
+    private TableColumn<Row, RowKind> kindColumn() {
+        TableColumn<Row, RowKind> col = new TableColumn<>("종류");
+        col.setPrefWidth(95);
+        col.setSortable(false);
         col.setEditable(true);
-        col.setCellFactory(c -> new EditCell());
-        col.setOnEditCommit(e -> {
-            int i = e.getTablePosition().getRow();
-            Row old = rows.get(i);
-            if (!e.getNewValue().equals(value.apply(old))) {
-                rows.set(i, update.apply(old, e.getNewValue()));
-                dirty = true;
+        col.setCellValueFactory(c -> new ReadOnlyObjectWrapper<>(c.getValue().kind()));
+        col.setCellFactory(c -> new ReviewCells.KindCell((idx, chosen) -> {
+            if (project != null && idx >= 0 && idx < project.rows().size()) {
+                applyEdit(ReviewEdits.setRowKind(project, idx, chosen), idx);
+            }
+        }));
+        return col;
+    }
+
+    private TableColumn<Row, String> speakerColumn() {
+        TableColumn<Row, String> col = new TableColumn<>("화자");
+        col.setPrefWidth(120);
+        col.setSortable(false);
+        col.setEditable(true);
+        col.setCellValueFactory(c -> new ReadOnlyStringWrapper(
+                c.getValue().speakerId() == null ? ReviewCells.UNASSIGNED_SPEAKER : c.getValue().speakerId()));
+        col.setCellFactory(c -> new ReviewCells.SpeakerCell(
+                () -> project == null ? List.of() : project.speakers(),
+                () -> speakerNames,
+                (idx, speakerId) -> {
+                    if (project != null && idx >= 0 && idx < project.rows().size()) {
+                        applyEdit(ReviewEdits.setRowSpeaker(project, idx, speakerId), idx);
+                    }
+                }));
+        return col;
+    }
+
+    private TableColumn<Row, String> flagColumn() {
+        TableColumn<Row, String> col = column("플래그", 150, r -> ReviewCells.formatFlags(r.flags()));
+        col.setCellFactory(c -> new TableCell<>() {
+            @Override
+            protected void updateItem(String item, boolean empty) {
+                super.updateItem(item, empty);
+                if (empty || item == null || item.isEmpty()) {
+                    setText(null);
+                    setStyle("");
+                    return;
+                }
+                setText(item);
+                Row rowItem = getTableRow() == null ? null : getTableRow().getItem();
+                if (rowItem != null && rowItem.flags().contains(Flag.TEXT_UNSURE)) {
+                    setStyle("-fx-text-fill: #C62828; -fx-font-weight: bold;");
+                } else {
+                    setStyle("-fx-text-fill: #E65100; -fx-font-weight: bold;");
+                }
             }
         });
         return col;
     }
 
-    /** TextFieldTableCell은 Enter 없이 저장하면 입력이 빠진다. 편집 중인 셀을 기억해 commitActiveEdit에서 확정한다. */
-    private final class EditCell extends TableCell<Row, String> {
-        private final TextField field = new TextField();
-
-        EditCell() {
-            field.setOnAction(e -> commitEdit(field.getText()));
-            field.setOnKeyPressed(e -> {
-                if (e.getCode() == KeyCode.ESCAPE) {
-                    cancelEdit();
-                }
-            });
-            field.focusedProperty().addListener((obs, was, focused) -> {
-                if (!focused && isEditing()) {
-                    commitEdit(field.getText());
-                }
-            });
-        }
-
-        @Override
-        public void startEdit() {
-            super.startEdit();
-            if (isEditing()) {
-                activeCell = this;
-                field.setText(getItem());
-                setText(null);
-                setGraphic(field);
-                field.requestFocus();
-                field.selectAll();
+    private TableColumn<Row, String> textColumn(
+            String title, double width, Function<Row, String> value, boolean koColumn) {
+        TableColumn<Row, String> col = column(title, width, value);
+        col.setEditable(true);
+        col.setCellFactory(c -> new ReviewCells.EditCell(
+                koColumn,
+                cell -> activeCell = cell,
+                cell -> {
+                    if (activeCell == cell) {
+                        activeCell = null;
+                    }
+                }));
+        col.setOnEditCommit(e -> {
+            int i = e.getTablePosition().getRow();
+            if (project == null || i < 0 || i >= project.rows().size()) {
+                return;
             }
-        }
+            Project next = koColumn
+                    ? ReviewEdits.setRowKo(project, i, e.getNewValue())
+                    : ReviewEdits.setRowJa(project, i, e.getNewValue());
+            applyEdit(next, i);
+        });
+        return col;
+    }
 
-        @Override
-        public void cancelEdit() {
-            super.cancelEdit();
-            showText();
-        }
-
-        @Override
-        public void commitEdit(String value) {
-            super.commitEdit(value);
-            showText();
-        }
-
-        @Override
-        protected void updateItem(String item, boolean empty) {
-            super.updateItem(item, empty);
-            if (isEditing()) {
-                field.setText(item);
-            } else {
-                showText();
-            }
-        }
-
-        private void showText() {
-            if (activeCell == this) {
-                activeCell = null;
-            }
-            setGraphic(null);
-            setText(isEmpty() ? null : getItem());
-        }
+    private static String nullToEmpty(String s) {
+        return s == null ? "" : s;
     }
 }

@@ -6,6 +6,7 @@ import java.nio.channels.FileLock;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CancellationException;
@@ -26,23 +27,29 @@ import javafx.stage.Window;
 import koja.core.Project;
 import koja.core.ProjectFiles;
 import koja.core.ProjectStore;
+import koja.engine.LlamaModel;
+import koja.engine.LlamaServerClient;
+import koja.engine.LlmClient;
 import koja.engine.LocalEngines;
 import koja.engine.Pipeline;
 import koja.runtime.AppPaths;
+import koja.runtime.AppSettings;
+import koja.runtime.AppSettings.LoadResult;
 import koja.runtime.EngineStore;
 import koja.runtime.ModelStore;
 import koja.runtime.ModelStore.CancelToken;
 import koja.runtime.ModelStore.ModelSpec;
 
 /**
- * M2 처리 창: 빠진 모델·엔진(윈도우)을 받고(처음 한 번) STT → 화자 구분 → 행 만들기를 돌린다. FX 스레드에서 부른다.
- * 끝나면 onDone(저장된 프로젝트)을, 취소·실패면 안내한 뒤 onStopped를 부른다. 완료된 단계는 남아 다시 실행하면 이어서 한다.
+ * 처리 창: 빠진 모델·엔진(윈도우)을 받고(처음 한 번) STT → 화자 구분 → 5단계 구조화를 돌린다(D-072·D-074·D-078).
+ * FX 스레드에서 부른다. 끝나면 onDone(저장된 프로젝트)을, 취소·실패면 안내한 뒤 onStopped를 부른다.
+ * 완료된 단계는 남아 다시 실행하면 이어서 한다.
  */
 final class PipelineDialog {
     private PipelineDialog() {}
 
     static void run(Window owner, Path projectFile, Consumer<Project> onDone, Runnable onStopped) {
-        // 폴더의 stt.json·diar.json은 project.json의 것이다. 같은 폴더의 다른 json(백업 등)으로 돌리면 그 파일들을 덮는다.
+        // 폴더의 stt.json·diar.json·rows.json은 project.json의 것이다. 같은 폴더의 다른 json으로 돌리면 덮어쓴다.
         if (!ProjectFiles.PROJECT.equals(projectFile.getFileName().toString())) {
             alert(owner, Alert.AlertType.ERROR, "처리할 수 없습니다", ProjectFiles.PROJECT
                     + "만 처리할 수 있습니다. 가져오기로 만든 프로젝트 폴더의 " + ProjectFiles.PROJECT + "를 여세요.");
@@ -50,11 +57,13 @@ final class PipelineDialog {
         }
         boolean stt;
         boolean diar;
+        boolean rebuildsRows;
         Project project;
         try {
             project = ProjectStore.load(projectFile);
             stt = Pipeline.pending(projectFile, project, Pipeline.STT);
             diar = Pipeline.pending(projectFile, project, Pipeline.DIAR);
+            rebuildsRows = Pipeline.rebuildsRows(projectFile, project);
         } catch (IOException e) {
             alert(owner, Alert.AlertType.ERROR, "처리할 수 없습니다", e.getMessage());
             return;
@@ -66,16 +75,24 @@ final class PipelineDialog {
             return;
         }
         // 저장한 검수 내용도 행을 새로 만들면 사라진다. 저장 안 한 편집 확인과 별개로 묻는다.
-        if (!project.rows().isEmpty() && Pipeline.rebuildsRows(projectFile, project) && !confirm(owner, "행 다시 만들기",
-                "저장된 행 " + project.rows().size() + "개(검수한 내용 포함)를 STT 구간으로 새로 만듭니다. 계속할까요?")) {
+        if (!project.rows().isEmpty() && rebuildsRows && !confirm(owner, "행 다시 만들기",
+                "저장된 행 " + project.rows().size() + "개(검수한 내용 포함)를 구조화 결과로 새로 만듭니다. 계속할까요?")) {
             return;
         }
-        // 모델 1.7GB를 받은 뒤에야 오디오가 없다고 실패하지 않게 먼저 본다(더미 프로젝트 등).
+        // 모델 다운로드를 시작하기 전에 오디오 존재를 먼저 본다(더미 프로젝트 등).
         if ((stt || diar) && !Files.isRegularFile(projectFile.toAbsolutePath().resolveSibling(ProjectFiles.AUDIO))) {
             alert(owner, Alert.AlertType.ERROR, "처리할 수 없습니다", ProjectFiles.AUDIO
                     + "가 프로젝트 폴더에 없습니다. 파일 → 가져오기로 영상을 가져오세요.");
             return;
         }
+        LoadResult settingsResult = AppSettings.loadSafely();
+        if (settingsResult.hasWarning()) {
+            alert(owner, Alert.AlertType.WARNING, "설정 기본값 사용", settingsResult.warning());
+        }
+        LlamaModel llmModel = SettingsDialog.resolveModel(settingsResult.settings());
+        // STT가 이미 끝나고 발언 구간이 비어 있으면 Pipeline이 LLM을 열지 않으므로(D-074) 모델·엔진도 받지 않는다.
+        boolean needLlm = needsLlm(rebuildsRows, stt, project);
+
         Path modelsDir;
         Path enginesDir;
         try {
@@ -87,12 +104,12 @@ final class PipelineDialog {
         }
         ModelStore store = new ModelStore(modelsDir);
         EngineStore engines = new EngineStore(enginesDir);
-        List<ModelSpec> missing = LocalEngines.missing(store, stt, diar);
-        List<ModelSpec> ensure = LocalEngines.toEnsure(store, stt, diar);
-        List<EngineStore.Engine> requiredEngines = EngineStore.required(stt, false);
+        List<ModelSpec> missing = missingModels(store, stt, diar, needLlm, llmModel);
+        List<ModelSpec> ensure = modelsToEnsure(store, stt, diar, needLlm, llmModel);
+        List<EngineStore.Engine> requiredEngines = EngineStore.required(stt, needLlm);
         List<EngineStore.Engine> missingEngines = engines.missing(requiredEngines);
         if ((!missing.isEmpty() || !missingEngines.isEmpty())
-                && !confirmDownload(owner, store, missing, engines, missingEngines)) {
+                && !confirmDownload(owner, store, missing, engines, missingEngines, needLlm ? llmModel : null)) {
             store.close();
             engines.close();
             return;
@@ -112,7 +129,7 @@ final class PipelineDialog {
                 try (FileChannel channel = FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
                         FileLock lock = channel.tryLock()) {
                     if (lock == null) {
-                        throw new IOException("다른 koja 창에서 전사·화자 구분을 하고 있습니다. 끝난 뒤 다시 실행하세요.");
+                        throw new IOException("다른 koja 창에서 전사·화자 구분·구조화를 하고 있습니다. 끝난 뒤 다시 실행하세요.");
                     }
                     return process();
                 }
@@ -136,9 +153,10 @@ final class PipelineDialog {
                     store.ensureDownloaded(spec, (done, unused) -> updateProgress(offset + done, total), token);
                     before += spec.expectedSize();
                 }
+                Pipeline.Opener<LlmClient> llmOpener = needLlm ? openLlm(store, llmModel, token) : null;
                 return Pipeline.run(projectFile, LocalEngines.transcriber(store), LocalEngines.diarizer(store),
-                        (stage, f) -> {
-                            updateMessage(label(stage));
+                        llmOpener, (stage, f) -> {
+                            updateMessage(label(stage, llmModel));
                             updateProgress(f < 0 ? -1 : f, 1);
                         });
             }
@@ -149,10 +167,10 @@ final class PipelineDialog {
         Stage dialog = new Stage();
         dialog.initOwner(owner);
         dialog.initModality(Modality.WINDOW_MODAL);
-        dialog.setTitle("전사·화자 구분 - " + projectFile.toAbsolutePath().getParent().getFileName());
+        dialog.setTitle("전사·화자 구분·구조화 - " + projectFile.toAbsolutePath().getParent().getFileName());
         VBox box = new VBox(10, step, bar, cancel);
         box.setPadding(new Insets(16));
-        dialog.setScene(new Scene(box, 480, 140));
+        dialog.setScene(new Scene(box, 500, 140));
 
         Thread worker = new Thread(task, "koja-pipeline");
         worker.setDaemon(true);
@@ -186,9 +204,9 @@ final class PipelineDialog {
             alert(owner, cancelled ? Alert.AlertType.INFORMATION : Alert.AlertType.ERROR,
                     cancelled ? "취소했습니다" : "처리에 실패했습니다",
                     (cancelled ? "" : (t.getMessage() == null ? t.toString() : t.getMessage()) + "\n\n")
-                            + "끝난 단계와 받은 모델은 남아 있습니다. 다시 실행하면 이어서 합니다(처리 → 전사·화자 구분 실행)."
-                            + (cancelled ? "" : "\n오류가 " + ProjectFiles.STT + "·" + ProjectFiles.DIAR
-                                    + "의 형식·내용이 잘못됐다는 것이면 그 파일을 지우고 다시 실행하면 그 단계부터 다시 합니다."
+                            + "끝난 단계와 받은 모델은 남아 있습니다. 다시 실행하면 이어서 합니다(처리 → 전사·화자 구분·구조화 실행)."
+                            + (cancelled ? "" : "\n오류가 " + ProjectFiles.STT + "·" + ProjectFiles.DIAR + "·"
+                                    + ProjectFiles.ROWS + "의 형식·내용이 잘못됐다는 것이면 그 파일을 지우고 다시 실행하면 그 단계부터 다시 합니다."
                                     + " 권한·잠금 오류면 지우지 말고 원인을 해결한 뒤 다시 실행하세요."));
             // 끝난 단계가 디스크에 저장됐다. 화면이 옛 프로젝트를 들고 있으면 저장할 때 그 완료 표시를 덮는다.
             onStopped.run();
@@ -196,6 +214,55 @@ final class PipelineDialog {
 
         dialog.show();
         worker.start();
+    }
+
+    static boolean needsLlm(boolean rebuildsRows, boolean sttPending, Project project) {
+        return rebuildsRows && (sttPending || !project.sttSegments().isEmpty());
+    }
+
+    static List<ModelSpec> missingModels(
+            ModelStore store, boolean stt, boolean diar, boolean needLlm, LlamaModel llmModel) {
+        List<ModelSpec> result = new ArrayList<>(LocalEngines.missing(store, stt, diar));
+        if (needLlm && !store.isInstalled(llmModel.spec())) {
+            result.add(llmModel.spec());
+        }
+        return List.copyOf(result);
+    }
+
+    static List<ModelSpec> modelsToEnsure(
+            ModelStore store, boolean stt, boolean diar, boolean needLlm, LlamaModel llmModel) {
+        List<ModelSpec> result = new ArrayList<>(LocalEngines.toEnsure(store, stt, diar));
+        // 대용량 LLM GGUF(5~17GB)는 whisper 모델과 마찬가지로 받을 때만 해시를 보고, 이미 설치됐으면 실행마다 다시 재지 않는다.
+        if (needLlm && !store.isInstalled(llmModel.spec())) {
+            result.add(llmModel.spec());
+        }
+        return List.copyOf(result);
+    }
+
+    private static Pipeline.Opener<LlmClient> openLlm(ModelStore store, LlamaModel model, CancelToken token) {
+        return () -> {
+            Path modelPath = store.pathOf(model.spec());
+            if (!Files.isRegularFile(modelPath)) {
+                return LlamaServerClient.open(store, model, null, token);
+            }
+            try {
+                return LlamaServerClient.builder(modelPath)
+                        .modelName(model.id())
+                        .start();
+            } catch (IOException e) {
+                // 시작에 실패했을 때만 해시를 검사해 손상된 GGUF를 지우고 다음 실행에서 다시 받게 한다.
+                if (!(e instanceof LlmClient.OutOfMemoryException)
+                        && Files.isRegularFile(modelPath)
+                        && !store.verify(model.spec())) {
+                    Files.delete(modelPath);
+                    IOException corrupt = new IOException(
+                            "LLM 모델 파일이 손상돼 지웠습니다. 다시 실행하면 새로 받습니다: " + modelPath);
+                    corrupt.addSuppressed(e);
+                    throw corrupt;
+                }
+                throw e;
+            }
+        };
     }
 
     private static void alert(Window owner, Alert.AlertType type, String header, String text) {
@@ -212,12 +279,20 @@ final class PipelineDialog {
         return alert.showAndWait().filter(ButtonType.OK::equals).isPresent();
     }
 
-    private static boolean confirmDownload(Window owner, ModelStore store, List<ModelSpec> missing,
-            EngineStore engines, List<EngineStore.Engine> missingEngines) {
+    private static boolean confirmDownload(
+            Window owner,
+            ModelStore store,
+            List<ModelSpec> missing,
+            EngineStore engines,
+            List<EngineStore.Engine> missingEngines,
+            LlamaModel llmModel) {
         StringBuilder text = new StringBuilder();
         if (!missing.isEmpty()) {
             text.append(String.format(Locale.ROOT, "처음 한 번 로컬 모델 %d개(약 %s)를 받습니다.%n저장 위치: %s%n",
                     missing.size(), size(missing.stream().mapToLong(ModelSpec::expectedSize).sum()), store.modelsDir()));
+            if (llmModel != null && missing.contains(llmModel.spec())) {
+                text.append("선택한 구조화 LLM: ").append(llmModel.displayName()).append('\n');
+            }
         }
         // 엔진은 공식 릴리스를 사용자가 직접 받는 것이라 라이선스를 받기 전에 알린다(D-078).
         if (!missingEngines.isEmpty()) {
@@ -237,10 +312,11 @@ final class PipelineDialog {
                 : String.format(Locale.ROOT, "%d MB", Math.max(1, Math.round(bytes / 1e6)));
     }
 
-    private static String label(String stage) {
+    static String label(String stage, LlamaModel llmModel) {
         return switch (stage) {
             case Pipeline.STT -> "음성 인식(STT)";
             case Pipeline.DIAR -> "화자 구분";
+            case Pipeline.ROWS -> llmModel == null ? "구조화" : "구조화 (" + llmModel.displayName() + ")";
             default -> stage;
         };
     }
