@@ -45,7 +45,7 @@ public final class KojaApp extends Application {
         MenuItem settings = new MenuItem("설정…");
         settings.setAccelerator(KeyCombination.keyCombination("Shortcut+,"));
         settings.setOnAction(e -> SettingsDialog.show(stage));
-        MenuItem process = new MenuItem("전사·화자 구분·구조화 실행");
+        MenuItem process = new MenuItem("전사·화자 구분·구조화·번역 실행");
         process.setAccelerator(KeyCombination.keyCombination("Shortcut+R"));
         process.setOnAction(e -> processOpen());
         MenuBar menus = new MenuBar(
@@ -119,13 +119,14 @@ public final class KojaApp extends Application {
         Path dir = chosenDir.toPath();
         Path file = dir.resolve(ProjectFiles.PROJECT);
         // 다른 영상의 프로젝트나 프록시를 덮어쓰지 않는다.
-        // 가져오기 뒤 처리가 stt.json·diar.json·rows.json을 쓰므로 그것도 본다.
+        // 가져오기 뒤 처리가 stt.json·diar.json·rows.json·translation.json을 쓰므로 그것도 본다.
         if (Files.exists(file) || Files.exists(dir.resolve(ProjectFiles.PROXY))
                 || Files.exists(dir.resolve(ProjectFiles.AUDIO)) || Files.exists(dir.resolve(ProjectFiles.STT))
-                || Files.exists(dir.resolve(ProjectFiles.DIAR)) || Files.exists(dir.resolve(ProjectFiles.ROWS))) {
+                || Files.exists(dir.resolve(ProjectFiles.DIAR)) || Files.exists(dir.resolve(ProjectFiles.ROWS))
+                || Files.exists(dir.resolve(ProjectFiles.TRANSLATION))) {
             error("가져올 수 없습니다", new IOException("project.json, " + ProjectFiles.PROXY + ", " + ProjectFiles.AUDIO + ", "
-                    + ProjectFiles.STT + ", " + ProjectFiles.DIAR + ", " + ProjectFiles.ROWS
-                    + " 중 하나가 이미 있는 폴더입니다. 빈 폴더를 고르세요."));
+                    + ProjectFiles.STT + ", " + ProjectFiles.DIAR + ", " + ProjectFiles.ROWS + ", "
+                    + ProjectFiles.TRANSLATION + " 중 하나가 이미 있는 폴더입니다. 빈 폴더를 고르세요."));
             return;
         }
         Path source = video.toPath().toAbsolutePath();

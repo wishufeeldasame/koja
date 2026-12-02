@@ -131,7 +131,7 @@ final class ReviewEdits {
             String msg = e.getMessage() == null ? e.toString() : e.getMessage();
             return new RowsLoadResult(null,
                     "rows.json을 읽을 수 없어 일부 숨긴 절을 표시하지 못했습니다(" + msg
-                            + "). 처리 → 전사·화자 구분·구조화 실행으로 구조화를 다시 실행할 수 있습니다.");
+                            + "). 처리 → 전사·화자 구분·구조화·번역 실행으로 구조화를 다시 실행할 수 있습니다.");
         }
         if (!isConsistentWithProject(project, stage.engine(), loaded)) {
             return new RowsLoadResult(null,
