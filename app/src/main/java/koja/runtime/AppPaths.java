@@ -1,9 +1,13 @@
 package koja.runtime;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.function.Predicate;
@@ -160,8 +164,48 @@ public final class AppPaths {
      * 설치판과 개발 실행, 다른 데이터 폴더를 쓰는 두 인스턴스도 같은 잠금을 잡는다(절대 규칙 5).
      */
     public static Path pipelineLockFile() {
+        return osDefaultDataDir().resolve("pipeline.lock");
+    }
+
+    /**
+     * 프로젝트 파일별 쓰기 잠금 파일. 프로젝트 폴더에 임시·잠금 파일을 남기지 않고 OS 기본 데이터 폴더의 {@code locks/}에 둔다.
+     * 설치판·개발 실행·서로 다른 {@code KOJA_DATA_DIR} 인스턴스도 같은 프로젝트에 대해 같은 잠금 파일을 공유한다.
+     */
+    public static Path projectLockFile(Path projectFile) {
+        return osDefaultDataDir().resolve("locks").resolve(projectLockKey(projectFile, System.getProperty("os.name")) + ".lock");
+    }
+
+    static String projectLockKey(Path projectFile, String osName) {
+        Path canonical = canonicalPath(projectFile);
+        String key = isWindows(osName) ? canonical.toString().toLowerCase(Locale.ROOT) : canonical.toString();
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(key.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 알고리즘을 찾을 수 없습니다", e);
+        }
+    }
+
+    private static Path canonicalPath(Path projectFile) {
+        Path abs = projectFile.toAbsolutePath().normalize();
+        try {
+            return abs.toRealPath();
+        } catch (IOException e) {
+            Path parent = abs.getParent();
+            if (parent != null) {
+                try {
+                    return parent.toRealPath().resolve(abs.getFileName());
+                } catch (IOException ignored) {
+                    // 부모 폴더가 아직 없으면 정규화 경로를 그대로 쓴다.
+                }
+            }
+            return abs;
+        }
+    }
+
+    private static Path osDefaultDataDir() {
         return dataDir(System.getProperty("os.name"), System.getenv("LOCALAPPDATA"), System.getenv("XDG_DATA_HOME"),
-                System.getProperty("user.home")).resolve("pipeline.lock");
+                System.getProperty("user.home"));
     }
 
     /** 모델 저장 폴더: {@code <데이터 폴더>/models}. */

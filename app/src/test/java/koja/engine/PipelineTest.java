@@ -24,6 +24,7 @@ import koja.core.StageStore;
 import koja.core.StageStore.DiarResult;
 import koja.core.StageStore.SttResult;
 import koja.core.StageStore.Turn;
+import koja.runtime.ProjectLock;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -736,5 +737,82 @@ class PipelineTest {
         StageStore.TranslationResult t = StageStore.loadTranslation(file.resolveSibling(ProjectFiles.TRANSLATION));
         assertEquals("valorant", t.glossary());
         assertEquals(List.of(), t.rows());
+    }
+
+    @Test
+    void externalReviewSaveDuringTranslationRaisesConflictWithoutOverwriting() throws Exception {
+        Path file = newProject(List.of());
+        Project structured = Pipeline.run(file, FakeStt::new, FakeDiar::new, this::fakeLlm, (s, f) -> {});
+        ProjectStore.Loaded windowB = ProjectStore.loadWithStamp(file);
+        log.clear();
+
+        // 창 A가 번역만 이어 실행하는 도중 창 B가 일본어 셀과 한국어를 수정해 저장한다.
+        Pipeline.Opener<LlmClient> racingMt = () -> {
+            LlmClient base = fakeSharedLlm();
+            return new LlmClient() {
+                public String name() { return base.name(); }
+                public Response complete(Request request) throws IOException, InterruptedException {
+                    List<Project.Row> rows = new ArrayList<>(windowB.project().rows());
+                    Project.Row r0 = rows.get(0);
+                    Project.Row r1 = rows.get(1);
+                    rows.set(0, new Project.Row(r0.id(), r0.kind(), r0.startMs(), r0.speakerId(), r0.ko(), "手動翻訳",
+                            r0.segIds(), List.of()));
+                    rows.set(1, new Project.Row(r1.id(), r1.kind(), r1.startMs(), r1.speakerId(), "고친 나", r1.ja(),
+                            r1.segIds(), r1.flags()));
+                    try (ProjectLock ignored = ProjectLock.acquire(file)) {
+                        ProjectStore.saveIfUnchanged(withRows(windowB.project(), rows), file, windowB.sha256());
+                    }
+                    return base.complete(request);
+                }
+                public void close() throws IOException { base.close(); }
+            };
+        };
+
+        assertThrows(ProjectStore.ConflictException.class, () -> Pipeline.run(file,
+                () -> { throw new AssertionError("STT"); },
+                () -> { throw new AssertionError("화자 구분"); },
+                racingMt, racingMt, "valorant", null, (s, f) -> {}));
+
+        // LLM은 정상 종료되고, 창 B의 검수 저장이 덮이지 않았으며 translation.json·완료 표시도 남지 않는다.
+        assertEquals(List.of("open llm", "close llm"), log);
+        Project onDisk = ProjectStore.load(file);
+        assertEquals("手動翻訳", onDisk.rows().get(0).ja());
+        assertEquals("고친 나", onDisk.rows().get(1).ko());
+        assertNull(onDisk.rows().get(1).ja());
+        assertFalse(onDisk.stages().containsKey(Pipeline.TRANSLATE));
+        assertFalse(Files.exists(file.resolveSibling(ProjectFiles.TRANSLATION)));
+        assertTrue(onDisk.stages().get(Pipeline.ROWS).done());
+        assertEquals(structured.rows().size(), onDisk.rows().size());
+    }
+
+    @Test
+    void staleReviewSaveAfterTranslationRaisesConflictWithoutOverwriting() throws Exception {
+        Path file = newProject(List.of());
+        Pipeline.run(file, FakeStt::new, FakeDiar::new, this::fakeLlm, (s, f) -> {});
+        ProjectStore.Loaded windowB = ProjectStore.loadWithStamp(file);
+        log.clear();
+
+        // 창 A가 번역을 끝내고 저장한 뒤, 옛 스냅샷을 든 창 B가 저장하려 하면 충돌로 막힌다.
+        Pipeline.Opener<LlmClient> shared = this::fakeSharedLlm;
+        Project translated = Pipeline.run(file,
+                () -> { throw new AssertionError("STT"); },
+                () -> { throw new AssertionError("화자 구분"); },
+                shared, shared, "valorant", null, (s, f) -> {});
+        assertEquals(List.of("訳r1", "訳r2"), translated.rows().stream().map(Project.Row::ja).toList());
+
+        List<Project.Row> staleEdit = new ArrayList<>(windowB.project().rows());
+        Project.Row r0 = staleEdit.get(0);
+        staleEdit.set(0, new Project.Row(r0.id(), r0.kind(), r0.startMs(), r0.speakerId(), r0.ko(), "古い編集",
+                r0.segIds(), r0.flags()));
+
+        assertThrows(ProjectStore.ConflictException.class, () -> {
+            try (ProjectLock ignored = ProjectLock.acquire(file)) {
+                ProjectStore.saveIfUnchanged(withRows(windowB.project(), staleEdit), file, windowB.sha256());
+            }
+        });
+
+        Project onDisk = ProjectStore.load(file);
+        assertEquals(List.of("訳r1", "訳r2"), onDisk.rows().stream().map(Project.Row::ja).toList());
+        assertTrue(onDisk.stages().get(Pipeline.TRANSLATE).done());
     }
 }

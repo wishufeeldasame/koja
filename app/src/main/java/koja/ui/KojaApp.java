@@ -23,10 +23,12 @@ import koja.core.Project;
 import koja.core.ProjectFiles;
 import koja.core.ProjectStore;
 import koja.runtime.AppSettings;
+import koja.runtime.ProjectLock;
 
 public final class KojaApp extends Application {
     private final ReviewView review = new ReviewView();
     private Stage stage;
+    private String projectStamp;
 
     @Override
     public void start(Stage stage) {
@@ -88,7 +90,8 @@ public final class KojaApp extends Application {
 
     private void open(Path file) {
         try {
-            show(ProjectStore.load(file), file);
+            ProjectStore.Loaded loaded = loadProject(file);
+            show(loaded.project(), file, loaded.sha256());
         } catch (IOException | RuntimeException e) {
             error("열 수 없습니다", e);
         }
@@ -139,8 +142,9 @@ public final class KojaApp extends Application {
                     new Project.Meta(name.contains(".") ? name.substring(0, name.lastIndexOf('.')) : name, "", List.of()),
                     null, List.of(), List.of(), List.of(), List.of(), glossary,
                     Map.of("import", new Project.Stage("ffmpeg", true)));
+            String stamp;
             try {
-                ProjectStore.save(project, file);
+                stamp = saveNewProject(project, file);
             } catch (IOException e) {
                 // 프로젝트 없이 남으면 같은 폴더로 다시 가져올 수 없다. 이번 가져오기가 만든 파일이다(위에서 없음을 확인).
                 try {
@@ -159,7 +163,7 @@ public final class KojaApp extends Application {
                 alert.setHeaderText("프록시 영상을 만들지 못했습니다");
                 alert.showAndWait();
             }
-            show(project, file);
+            show(project, file, stamp);
             process(file);
         }, e -> error("가져오기에 실패했습니다", e instanceof Exception ex ? ex : new IOException(e)));
     }
@@ -178,7 +182,7 @@ public final class KojaApp extends Application {
     }
 
     private void process(Path file) {
-        PipelineDialog.run(stage, file, project -> show(project, file), () -> open(file));
+        PipelineDialog.run(stage, file, project -> open(file), () -> open(file));
     }
 
     private void createDummy() {
@@ -209,13 +213,14 @@ public final class KojaApp extends Application {
             return;
         }
         Project project = DummyProject.create(video.toPath());
+        String stamp;
         try {
-            ProjectStore.save(project, file);
+            stamp = saveNewProject(project, file);
         } catch (IOException e) {
             error("저장할 수 없습니다", e);
             return;
         }
-        show(project, file);
+        show(project, file, stamp);
     }
 
     private void save() {
@@ -225,15 +230,47 @@ public final class KojaApp extends Application {
             return;
         }
         try {
-            ProjectStore.save(edited, review.file());
+            projectStamp = saveReview(edited, review.file(), projectStamp);
             review.markSaved(edited);
+        } catch (ProjectStore.ConflictException e) {
+            error("저장 충돌", e);
         } catch (IOException e) {
             error("저장할 수 없습니다", e);
         }
     }
 
-    private void show(Project project, Path file) {
+    /** 프로젝트 쓰기 잠금 안에서 project.json과 저장 충돌 판정용 지문을 함께 읽는다. */
+    static ProjectStore.Loaded loadProject(Path file) throws IOException {
+        try (ProjectLock ignored = ProjectLock.acquire(file)) {
+            return ProjectStore.loadWithStamp(file);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("프로젝트 열기 대기가 취소되었습니다", e);
+        }
+    }
+
+    /** 파이프라인과 같은 프로젝트 쓰기 잠금 안에서, 읽은 뒤 디스크가 바뀌지 않았을 때만 검수 편집을 저장한다(D-087). */
+    static String saveReview(Project edited, Path file, String expectedStamp) throws IOException {
+        try (ProjectLock ignored = ProjectLock.acquire(file)) {
+            return ProjectStore.saveIfUnchanged(edited, file, expectedStamp);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("저장 대기가 취소되었습니다", e);
+        }
+    }
+
+    private static String saveNewProject(Project project, Path file) throws IOException {
+        try (ProjectLock ignored = ProjectLock.acquire(file)) {
+            return ProjectStore.saveReturningStamp(project, file);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("저장 대기가 취소되었습니다", e);
+        }
+    }
+
+    private void show(Project project, Path file, String stamp) {
         review.show(project, file);
+        this.projectStamp = stamp;
         stage.setTitle("koja - " + file.toAbsolutePath());
     }
 

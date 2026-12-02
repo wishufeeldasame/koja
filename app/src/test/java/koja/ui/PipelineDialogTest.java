@@ -303,6 +303,73 @@ class PipelineDialogTest {
         assertNotNull(StageStore.loadTranslation(projectFile.resolveSibling(ProjectFiles.TRANSLATION)));
     }
 
+    @Test
+    void reviewSaveAndPipelineShareProjectLockAndDetectConflictInBothDirections() throws Exception {
+        Path projectFile = tmp.resolve("동시 저장 프로젝트").resolve(ProjectFiles.PROJECT);
+        Project base = new Project(
+                Project.CURRENT_VERSION,
+                new Project.Source("a.mp4", 5_000),
+                new Project.Meta("t", "", List.of()),
+                null, List.of(), List.of(), List.of(), List.of(), "valorant",
+                Map.of("import", new Project.Stage("ffmpeg", true)));
+        ProjectStore.save(base, projectFile);
+
+        Pipeline.Opener<Transcriber> stt = () -> new Transcriber() {
+            public String name() { return "fake-stt"; }
+            public SttResult transcribe(Path audio, DoubleConsumer progress) {
+                return new SttResult(1, "fake-stt", List.of(
+                        new SttSegment(1, 0, 1_000, "스파이크 설치", "ko", null)));
+            }
+            public void close() {}
+        };
+        Pipeline.Opener<Diarizer> diar = () -> new Diarizer() {
+            public String name() { return "fake-diar"; }
+            public DiarResult diarize(Path audio, DoubleConsumer progress) {
+                return new DiarResult(1, "fake-diar", List.of(new Turn(0, 1_000, "A")));
+            }
+            public void close() {}
+        };
+        Pipeline.Opener<LlmClient> structureOnly = () -> new LlmClient() {
+            public String name() { return "fake-llm"; }
+            public Response complete(Request request) {
+                if (request.jsonSchema().contains("\"videoType\"")) {
+                    return new Response("{\"videoType\":\"FREE\",\"speakers\":[{\"id\":\"S1\",\"role\":\"INTERVIEWEE\"}]}",
+                            null, "stop");
+                }
+                return new Response("{\"items\":[{\"id\":1,\"action\":\"LINE\",\"newRow\":true,\"flags\":[]}]}",
+                        null, "stop");
+            }
+            public void close() {}
+        };
+        // 먼저 구조화까지만 끝낸 상태를 만든다.
+        Pipeline.run(projectFile, stt, diar, structureOnly, (s, f) -> {});
+        ProjectStore.Loaded windowB = KojaApp.loadProject(projectFile);
+
+        // 1) 번역 도중 다른 창(KojaApp.saveReview)이 일본어를 저장하면 번역 최종 저장이 충돌로 중단되고 검수 저장이 남는다.
+        Pipeline.Opener<LlmClient> racingTranslate = () -> new LlmClient() {
+            public String name() { return "fake-llm"; }
+            public Response complete(Request request) throws IOException {
+                Project edited = ReviewEdits.setRowJa(windowB.project(), 0, "手動で入力");
+                KojaApp.saveReview(edited, projectFile, windowB.sha256());
+                return new Response("{\"items\":[{\"id\":\"r1\",\"ja\":\"自動翻訳\"}]}", null, "stop");
+            }
+            public void close() {}
+        };
+        assertThrows(ProjectStore.ConflictException.class, () -> PipelineDialog.executePipeline(
+                projectFile,
+                () -> { throw new AssertionError("STT"); },
+                () -> { throw new AssertionError("DIAR"); },
+                racingTranslate, "valorant", tmp.resolve("용어집"), (s, f) -> {}));
+        assertEquals("手動で入力", ProjectStore.load(projectFile).rows().getFirst().ja());
+        assertFalse(Files.exists(projectFile.resolveSibling(ProjectFiles.TRANSLATION)));
+
+        // 2) 옛 스냅샷으로 KojaApp.saveReview를 다시 부르면 충돌이 발생하고 최신 디스크 내용이 유지된다.
+        Project staleEdit = ReviewEdits.setRowJa(windowB.project(), 0, "古い上書き");
+        assertThrows(ProjectStore.ConflictException.class,
+                () -> KojaApp.saveReview(staleEdit, projectFile, windowB.sha256()));
+        assertEquals("手動で入力", ProjectStore.load(projectFile).rows().getFirst().ja());
+    }
+
     private static Project projectWithRows(List<Row> rows) {
         return new Project(
                 Project.CURRENT_VERSION,
