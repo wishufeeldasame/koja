@@ -45,6 +45,7 @@ import koja.runtime.EngineStore;
 import koja.runtime.ModelStore;
 import koja.runtime.ModelStore.CancelToken;
 import koja.runtime.ModelStore.ModelSpec;
+import koja.runtime.ProjectLock;
 
 /**
  * 처리 창: 빠진 모델·엔진(윈도우)을 받고(처음 한 번) STT → 화자 구분 → 5단계 구조화 → 7단계 번역을 돌린다(D-072·D-074·D-078·D-080·D-081·D-087).
@@ -66,8 +67,11 @@ final class PipelineDialog {
         boolean rebuildsRows;
         boolean translate;
         Project project;
+        String expectedStamp;
         try {
-            project = ProjectStore.load(projectFile);
+            ProjectStore.Loaded loaded = KojaApp.loadProject(projectFile);
+            project = loaded.project();
+            expectedStamp = loaded.sha256();
             stt = Pipeline.pending(projectFile, project, Pipeline.STT);
             diar = Pipeline.pending(projectFile, project, Pipeline.DIAR);
             rebuildsRows = Pipeline.rebuildsRows(projectFile, project);
@@ -199,11 +203,11 @@ final class PipelineDialog {
                     before += spec.expectedSize();
                 }
                 if (deleteInvalidRowsInLock) {
-                    deleteInvalidRowsIfStillNeeded(projectFile);
+                    deleteInvalidRowsIfStillNeeded(projectFile, expectedStamp);
                 }
                 Pipeline.Opener<LlmClient> llmOpener = openLlm(store, llmModel);
                 return executePipeline(projectFile, LocalEngines.transcriber(store), LocalEngines.diarizer(store),
-                        llmOpener, glossaryId, glossaryDir, (stage, f) -> {
+                        llmOpener, glossaryId, glossaryDir, expectedStamp, (stage, f) -> {
                             updateMessage(label(stage, llmModel));
                             updateProgress(f < 0 ? -1 : f, 1);
                         });
@@ -308,16 +312,31 @@ final class PipelineDialog {
     }
 
     /** 잠금 안에서 디스크의 project.json과 rows.json을 다시 읽어 여전히 손상·불일치일 때만 삭제한다(D-072). */
-    static boolean deleteInvalidRowsIfStillNeeded(Path projectFile) throws IOException {
-        Project current = ProjectStore.load(projectFile);
-        RowsFileCheck check = inspectRowsFile(projectFile, current);
-        if (check.state() == RowsFileState.ACCESS_ERROR) {
-            throw new IOException("rows.json 파일에 접근할 수 없습니다: " + check.detail());
+    static boolean deleteInvalidRowsIfStillNeeded(Path projectFile) throws IOException, InterruptedException {
+        return deleteInvalidRowsIfStillNeeded(projectFile, null);
+    }
+
+    /**
+     * 프로젝트 쓰기 잠금 안에서 승인 시점 지문({@code expectedStamp})을 검증한 뒤,
+     * rows.json이 여전히 손상·불일치일 때만 삭제한다(D-072·D-087).
+     */
+    static boolean deleteInvalidRowsIfStillNeeded(Path projectFile, String expectedStamp)
+            throws IOException, InterruptedException {
+        try (ProjectLock ignored = ProjectLock.acquire(projectFile)) {
+            ProjectStore.Loaded current = ProjectStore.loadWithStamp(projectFile);
+            if (expectedStamp != null && !expectedStamp.equals(current.sha256())) {
+                throw new ProjectStore.ConflictException(
+                        "다른 창이나 작업에서 project.json이 변경되어 처리를 계속할 수 없습니다. 프로젝트를 다시 열어 최신 내용을 확인하세요.");
+            }
+            RowsFileCheck check = inspectRowsFile(projectFile, current.project());
+            if (check.state() == RowsFileState.ACCESS_ERROR) {
+                throw new IOException("rows.json 파일에 접근할 수 없습니다: " + check.detail());
+            }
+            if (check.state() != RowsFileState.CORRUPT && check.state() != RowsFileState.MISMATCH) {
+                return false;
+            }
+            return Files.deleteIfExists(projectFile.toAbsolutePath().resolveSibling(ProjectFiles.ROWS));
         }
-        if (check.state() != RowsFileState.CORRUPT && check.state() != RowsFileState.MISMATCH) {
-            return false;
-        }
-        return Files.deleteIfExists(projectFile.toAbsolutePath().resolveSibling(ProjectFiles.ROWS));
     }
 
     /** 설정의 용어집 ID를 번역 단계에 넘길 값으로 정규화한다. 빈 문자열("사용 안 함")이면 null. */
@@ -342,7 +361,20 @@ final class PipelineDialog {
             String glossaryId,
             Path glossaryDir,
             Pipeline.Listener listener) throws IOException, InterruptedException {
-        return Pipeline.run(projectFile, stt, diar, llmOpener, llmOpener, glossaryId, glossaryDir, listener);
+        return executePipeline(projectFile, stt, diar, llmOpener, glossaryId, glossaryDir, null, listener);
+    }
+
+    /** 승인 시점 지문({@code expectedStamp})을 함께 넘겨 다운로드·대기 중 외부 저장과 충돌하면 중단한다(D-087). */
+    static Project executePipeline(
+            Path projectFile,
+            Pipeline.Opener<? extends Transcriber> stt,
+            Pipeline.Opener<? extends Diarizer> diar,
+            Pipeline.Opener<? extends LlmClient> llmOpener,
+            String glossaryId,
+            Path glossaryDir,
+            String expectedStamp,
+            Pipeline.Listener listener) throws IOException, InterruptedException {
+        return Pipeline.run(projectFile, stt, diar, llmOpener, llmOpener, glossaryId, glossaryDir, expectedStamp, listener);
     }
 
     static boolean needsLlm(

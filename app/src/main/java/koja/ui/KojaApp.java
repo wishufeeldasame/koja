@@ -3,6 +3,7 @@ package koja.ui;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -144,15 +145,13 @@ public final class KojaApp extends Application {
                     Map.of("import", new Project.Stage("ffmpeg", true)));
             String stamp;
             try {
-                stamp = saveNewProject(project, file);
+                stamp = saveImportedProject(project, file);
+            } catch (ProjectStore.ConflictException e) {
+                deleteImportedMedia(dir);
+                error("저장 충돌", e);
+                return;
             } catch (IOException e) {
-                // 프로젝트 없이 남으면 같은 폴더로 다시 가져올 수 없다. 이번 가져오기가 만든 파일이다(위에서 없음을 확인).
-                try {
-                    Files.deleteIfExists(dir.resolve(ProjectFiles.AUDIO));
-                    Files.deleteIfExists(dir.resolve(ProjectFiles.PROXY));
-                } catch (IOException ignored) {
-                    // 저장 실패를 알리는 것이 먼저다.
-                }
+                deleteImportedMedia(dir);
                 error("저장할 수 없습니다", e);
                 return;
             }
@@ -256,6 +255,31 @@ public final class KojaApp extends Application {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException("저장 대기가 취소되었습니다", e);
+        }
+    }
+
+    /** 가져오기 전용 저장: ffmpeg 변환 도중 같은 폴더에 project.json이 새로 생겼으면 덮지 않고 충돌로 알린다(D-087). */
+    static String saveImportedProject(Project project, Path file) throws IOException {
+        try (ProjectLock ignored = ProjectLock.acquire(file)) {
+            if (Files.exists(file, LinkOption.NOFOLLOW_LINKS)) {
+                throw new ProjectStore.ConflictException(
+                        "가져오기 도중 같은 폴더에 " + ProjectFiles.PROJECT
+                                + "이(가) 새로 생겨 저장할 수 없습니다. 기존 프로젝트를 보존했습니다: " + file);
+            }
+            return ProjectStore.saveReturningStamp(project, file);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("저장 대기가 취소되었습니다", e);
+        }
+    }
+
+    private static void deleteImportedMedia(Path dir) {
+        // 프로젝트 없이 남으면 같은 폴더로 다시 가져올 수 없고 기존 더미의 재생 영상에도 영향을 준다. 이번 가져오기가 만든 파일이다.
+        try {
+            Files.deleteIfExists(dir.resolve(ProjectFiles.AUDIO));
+            Files.deleteIfExists(dir.resolve(ProjectFiles.PROXY));
+        } catch (IOException ignored) {
+            // 저장 실패·충돌을 알리는 것이 먼저다.
         }
     }
 

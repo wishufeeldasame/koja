@@ -86,7 +86,7 @@ public final class Pipeline {
     public static Project run(Path projectFile, Opener<? extends Transcriber> stt, Opener<? extends Diarizer> diar,
             Opener<? extends LlmClient> llm, Opener<? extends LlmClient> translator, Path glossaryDir, Listener listener)
             throws IOException, InterruptedException {
-        return runInternal(projectFile, stt, diar, llm, translator, false, null, glossaryDir, listener);
+        return runInternal(projectFile, stt, diar, llm, translator, false, null, glossaryDir, null, listener);
     }
 
     /**
@@ -97,19 +97,31 @@ public final class Pipeline {
     public static Project run(Path projectFile, Opener<? extends Transcriber> stt, Opener<? extends Diarizer> diar,
             Opener<? extends LlmClient> llm, Opener<? extends LlmClient> translator, String glossaryId, Path glossaryDir,
             Listener listener) throws IOException, InterruptedException {
-        return runInternal(projectFile, stt, diar, llm, translator, true, glossaryId, glossaryDir, listener);
+        return runInternal(projectFile, stt, diar, llm, translator, true, glossaryId, glossaryDir, null, listener);
+    }
+
+    /**
+     * 실행 전 승인한 스냅샷의 지문({@code expectedStamp})을 함께 검증한다(D-087).
+     * 확인창·모델 다운로드 사이에 다른 창이 {@code project.json}을 바꿨으면 단계를 시작하기 전에
+     * {@link ProjectStore.ConflictException}으로 중단한다.
+     */
+    public static Project run(Path projectFile, Opener<? extends Transcriber> stt, Opener<? extends Diarizer> diar,
+            Opener<? extends LlmClient> llm, Opener<? extends LlmClient> translator, String glossaryId, Path glossaryDir,
+            String expectedStamp, Listener listener) throws IOException, InterruptedException {
+        return runInternal(projectFile, stt, diar, llm, translator, true, glossaryId, glossaryDir, expectedStamp, listener);
     }
 
     private static Project runInternal(Path projectFile, Opener<? extends Transcriber> stt,
             Opener<? extends Diarizer> diar, Opener<? extends LlmClient> llm, Opener<? extends LlmClient> translator,
-            boolean overrideGlossary, String glossaryId, Path glossaryDir, Listener listener)
+            boolean overrideGlossary, String glossaryId, Path glossaryDir, String expectedStamp, Listener listener)
             throws IOException, InterruptedException {
         if (RUN.isHeldByCurrentThread()) {
             throw new IllegalStateException("파이프라인 실행 중에 다시 실행할 수 없습니다");
         }
         RUN.lockInterruptibly();
         try {
-            return runStages(projectFile, stt, diar, llm, translator, overrideGlossary, glossaryId, glossaryDir, listener);
+            return runStages(projectFile, stt, diar, llm, translator, overrideGlossary, glossaryId, glossaryDir,
+                    expectedStamp, listener);
         } catch (ClosedByInterruptException e) {
             InterruptedException ie = new InterruptedException("저장 중 취소");
             ie.initCause(e);
@@ -121,13 +133,13 @@ public final class Pipeline {
 
     private static Project runStages(Path projectFile, Opener<? extends Transcriber> stt,
             Opener<? extends Diarizer> diar, Opener<? extends LlmClient> llm, Opener<? extends LlmClient> translator,
-            boolean overrideGlossary, String glossaryId, Path glossaryDir, Listener listener)
+            boolean overrideGlossary, String glossaryId, Path glossaryDir, String expectedStamp, Listener listener)
             throws IOException, InterruptedException {
         Path dir = projectFile.toAbsolutePath().getParent();
         Path audio = dir.resolve(ProjectFiles.AUDIO);
         Path sttFile = dir.resolve(ProjectFiles.STT);
         Path diarFile = dir.resolve(ProjectFiles.DIAR);
-        ProjectSession session = ProjectSession.load(projectFile);
+        ProjectSession session = ProjectSession.load(projectFile, expectedStamp);
         Project project = session.project();
 
         SttResult sttResult;
@@ -252,9 +264,14 @@ public final class Pipeline {
             this.current = loaded.project();
         }
 
-        static ProjectSession load(Path file) throws IOException, InterruptedException {
+        static ProjectSession load(Path file, String expectedStamp) throws IOException, InterruptedException {
             try (ProjectLock ignored = ProjectLock.acquire(file)) {
-                return new ProjectSession(file, ProjectStore.loadWithStamp(file));
+                ProjectStore.Loaded loaded = ProjectStore.loadWithStamp(file);
+                if (expectedStamp != null && !expectedStamp.equals(loaded.sha256())) {
+                    throw new ProjectStore.ConflictException(
+                            "다른 창이나 작업에서 project.json이 변경되어 처리를 계속할 수 없습니다. 프로젝트를 다시 열어 최신 내용을 확인하세요.");
+                }
+                return new ProjectSession(file, loaded);
             }
         }
 

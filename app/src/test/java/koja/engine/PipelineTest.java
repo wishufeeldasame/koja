@@ -815,4 +815,30 @@ class PipelineTest {
         assertEquals(List.of("訳r1", "訳r2"), onDisk.rows().stream().map(Project.Row::ja).toList());
         assertTrue(onDisk.stages().get(Pipeline.TRANSLATE).done());
     }
+
+    @Test
+    void expectedStampMismatchAbortsBeforeRebuildingRowsOrOpeningEngines() throws Exception {
+        Path file = newProject(List.of());
+        Pipeline.run(file, FakeStt::new, FakeDiar::new, this::fakeLlm, (s, f) -> {});
+        Files.delete(file.resolveSibling(ProjectFiles.ROWS));
+        ProjectStore.Loaded approved = ProjectStore.loadWithStamp(file);
+        log.clear();
+
+        // 승인 뒤 다른 창이 일본어 셀을 채워 저장한다.
+        List<Project.Row> edited = new ArrayList<>(approved.project().rows());
+        Project.Row r0 = edited.get(0);
+        edited.set(0, new Project.Row(r0.id(), r0.kind(), r0.startMs(), r0.speakerId(), r0.ko(), "承認後の編集",
+                r0.segIds(), r0.flags()));
+        try (ProjectLock ignored = ProjectLock.acquire(file)) {
+            ProjectStore.saveIfUnchanged(withRows(approved.project(), edited), file, approved.sha256());
+        }
+
+        assertThrows(ProjectStore.ConflictException.class, () -> Pipeline.run(file,
+                FakeStt::new, FakeDiar::new, this::fakeSharedLlm, this::fakeSharedLlm,
+                "valorant", null, approved.sha256(), (s, f) -> {}));
+
+        assertEquals(List.of(), log);
+        assertEquals("承認後の編集", ProjectStore.load(file).rows().get(0).ja());
+        assertFalse(Files.exists(file.resolveSibling(ProjectFiles.ROWS)));
+    }
 }

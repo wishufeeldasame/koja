@@ -179,7 +179,7 @@ class PipelineDialogTest {
     }
 
     @Test
-    void detectsCorruptedAndMismatchedRowsJsonForRecovery() throws IOException {
+    void detectsCorruptedAndMismatchedRowsJsonForRecovery() throws Exception {
         Path projectFile = tmp.resolve(ProjectFiles.PROJECT);
         Path rowsFile = tmp.resolve(ProjectFiles.ROWS);
         Project structured = new Project(
@@ -368,6 +368,104 @@ class PipelineDialogTest {
         assertThrows(ProjectStore.ConflictException.class,
                 () -> KojaApp.saveReview(staleEdit, projectFile, windowB.sha256()));
         assertEquals("手動で入力", ProjectStore.load(projectFile).rows().getFirst().ja());
+    }
+
+    @Test
+    void saveImportedProjectRejectsOverwriteWhenProjectAppearedDuringImport() throws IOException {
+        Path projectFile = tmp.resolve("가져오기 충돌").resolve(ProjectFiles.PROJECT);
+        Project imported = new Project(
+                Project.CURRENT_VERSION,
+                new Project.Source("new.mp4", 5_000),
+                new Project.Meta("새 가져오기", "", List.of()),
+                null, List.of(), List.of(), List.of(), List.of(), "valorant",
+                Map.of("import", new Project.Stage("ffmpeg", true)));
+
+        // 빈 폴더면 정상 저장되고 디스크 지문을 돌려준다.
+        String createdStamp = KojaApp.saveImportedProject(imported, projectFile);
+        assertEquals(createdStamp, ProjectStore.loadWithStamp(projectFile).sha256());
+
+        // 변환 도중 다른 창이 같은 폴더에 project.json을 만들고 저장한 상황을 재현한다.
+        Path conflictFile = tmp.resolve("가져오기 중 생성").resolve(ProjectFiles.PROJECT);
+        Project otherWindow = new Project(
+                Project.CURRENT_VERSION,
+                new Project.Source("dummy.mp4", 3_000),
+                new Project.Meta("다른 창 편집본", "", List.of()),
+                null, List.of(), List.of(),
+                List.of(new Row("r1", RowKind.LINE, 0L, "S1", "원문", "편집된 번역", List.of(1), List.of())),
+                List.of(), "valorant", Map.of());
+        ProjectStore.save(otherWindow, conflictFile);
+
+        assertThrows(ProjectStore.ConflictException.class, () -> KojaApp.saveImportedProject(imported, conflictFile));
+        assertEquals(otherWindow, ProjectStore.load(conflictFile));
+    }
+
+    @Test
+    void rowRebuildAndInvalidRowsDeleteAbortWithConflictWhenProjectChangedAfterApproval() throws Exception {
+        Path projectFile = tmp.resolve("행 재생성 충돌").resolve(ProjectFiles.PROJECT);
+        Path rowsFile = projectFile.resolveSibling(ProjectFiles.ROWS);
+        Project base = new Project(
+                Project.CURRENT_VERSION,
+                new Project.Source("a.mp4", 5_000),
+                new Project.Meta("t", "", List.of()),
+                null, List.of(), List.of(), List.of(), List.of(), "valorant",
+                Map.of("import", new Project.Stage("ffmpeg", true)));
+        ProjectStore.save(base, projectFile);
+
+        Pipeline.Opener<Transcriber> stt = () -> new Transcriber() {
+            public String name() { return "fake-stt"; }
+            public SttResult transcribe(Path audio, DoubleConsumer progress) {
+                return new SttResult(1, "fake-stt", List.of(
+                        new SttSegment(1, 0, 1_000, "스파이크 설치", "ko", null)));
+            }
+            public void close() {}
+        };
+        Pipeline.Opener<Diarizer> diar = () -> new Diarizer() {
+            public String name() { return "fake-diar"; }
+            public DiarResult diarize(Path audio, DoubleConsumer progress) {
+                return new DiarResult(1, "fake-diar", List.of(new Turn(0, 1_000, "A")));
+            }
+            public void close() {}
+        };
+        Pipeline.Opener<LlmClient> structureOnly = () -> new LlmClient() {
+            public String name() { return "fake-llm"; }
+            public Response complete(Request request) {
+                if (request.jsonSchema().contains("\"videoType\"")) {
+                    return new Response("{\"videoType\":\"FREE\",\"speakers\":[{\"id\":\"S1\",\"role\":\"INTERVIEWEE\"}]}",
+                            null, "stop");
+                }
+                return new Response("{\"items\":[{\"id\":1,\"action\":\"LINE\",\"newRow\":true,\"flags\":[]}]}",
+                        null, "stop");
+            }
+            public void close() {}
+        };
+        Pipeline.run(projectFile, stt, diar, structureOnly, (s, f) -> {});
+
+        // 시나리오 1: rows.json이 없는 상태에서 A가 행 재생성을 승인하고 모델을 받는 동안 B가 일본어를 저장.
+        Files.delete(rowsFile);
+        ProjectStore.Loaded approved = KojaApp.loadProject(projectFile);
+        assertTrue(Pipeline.rebuildsRows(projectFile, approved.project()));
+
+        Project editedByB = ReviewEdits.setRowJa(approved.project(), 0, "다운로드 중 편집");
+        String stampAfterB = KojaApp.saveReview(editedByB, projectFile, approved.sha256());
+
+        assertThrows(ProjectStore.ConflictException.class, () -> PipelineDialog.executePipeline(
+                projectFile,
+                () -> { throw new AssertionError("STT를 열면 안 된다"); },
+                () -> { throw new AssertionError("화자 구분을 열면 안 된다"); },
+                () -> { throw new AssertionError("LLM을 열면 안 된다"); },
+                "valorant", tmp.resolve("용어집"), approved.sha256(), (s, f) -> {}));
+        assertEquals("다운로드 중 편집", ProjectStore.load(projectFile).rows().getFirst().ja());
+        assertFalse(Files.exists(rowsFile));
+
+        // 시나리오 2: 손상된 rows.json 교체를 승인한 뒤 B가 저장하면 rows.json 삭제도 충돌로 중단된다.
+        Files.writeString(rowsFile, "{corrupt", StandardCharsets.UTF_8);
+        Project editedAgainByB = ReviewEdits.setRowJa(editedByB, 0, "손상 복구 대기 중 편집");
+        KojaApp.saveReview(editedAgainByB, projectFile, stampAfterB);
+
+        assertThrows(ProjectStore.ConflictException.class,
+                () -> PipelineDialog.deleteInvalidRowsIfStillNeeded(projectFile, stampAfterB));
+        assertTrue(Files.exists(rowsFile));
+        assertEquals("손상 복구 대기 중 편집", ProjectStore.load(projectFile).rows().getFirst().ja());
     }
 
     private static Project projectWithRows(List<Row> rows) {
