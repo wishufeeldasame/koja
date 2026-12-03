@@ -80,6 +80,11 @@ class TranslationValidatorTest {
         assertNotNull(one("그래서 그 라운드는 저희가 준비한 대로 했습니다", "。").error());
         assertNotNull(one("그래서 그 라운드는 저희가 준비한 대로 했습니다", "…").error());
         assertNotNull(one("네", ".").error());
+        // 짧아도 뜻 있는 원문을 말줄임표로 대신한 것
+        assertNotNull(one("네", "…").error());
+        assertNotNull(one("1대0", "…").error());
+        assertNotNull(one("이겼어", "...").error());
+        assertNotNull(one("GG", "‥").error());
     }
 
     @Test
@@ -96,7 +101,8 @@ class TranslationValidatorTest {
         // 짧은 머뭇거림의 말줄임표
         assertNull(one("어…", "…").error());
         assertNull(one("음...", "...").error());
-        assertNull(one("네", "…").error());
+        assertNull(one("어, 어, 어, 어…", "…").error());
+        assertNull(one("으음", "……").error());
         // isLetterOrDigit 밖의 숫자 표기
         assertNull(one("1", "①").error());
         assertNull(one("IV", "Ⅳ").error());
@@ -119,6 +125,23 @@ class TranslationValidatorTest {
                 .error());
         assertNotNull(TranslationValidator.parse(items("r1", "별빛 팀이에요"), List.of("r1"), List.of("별빛 팀이에요"), g)
                 .error());
+    }
+
+    static TranslationValidator.Parsed withTerms(String ko, String ja, String... terms) {
+        List<Glossary.Term> t = java.util.Arrays.stream(terms).map(x -> new Glossary.Term(x, x, null)).toList();
+        return TranslationValidator.parse(items("r1", ja), List.of("r1"), List.of(ko),
+                new Glossary(Glossary.CURRENT_VERSION, "t", "T", t));
+    }
+
+    @Test
+    void glossarySpansDoNotDependOnOrderOrDeletion() {
+        // 짧은 표기가 먼저 등록돼도 긴 표기 구간을 쓴다.
+        assertNull(withTerms("별빛 팀이에요", "チーム「별빛」です", "별", "별빛").error());
+        assertNull(withTerms("별빛 팀이에요", "チーム「별빛」です", "별빛", "별").error());
+        // 지운 자리에 새로 생긴 표기는 예외가 아니다.
+        assertNotNull(withTerms("별빛 달빛", "両チームは「달별빛빛」です", "별빛", "달빛").error());
+        assertNotNull(withTerms("별빛 달빛 달별빛빛", "별빛 달빛 달별빛빛", "별빛", "달빛").error());
+        assertNull(withTerms("별빛 달빛", "「별빛」と「달빛」です", "별빛", "달빛").error());
     }
 
     @Test
