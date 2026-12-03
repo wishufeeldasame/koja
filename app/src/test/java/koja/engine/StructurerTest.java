@@ -84,6 +84,15 @@ class StructurerTest {
     }
 
     @Test
+    void symbolOnlyUnitGoesToIgnoredAndResultStillCoversEveryUnit() throws Exception {
+        List<Unit> in = new ArrayList<>(units(3));
+        in.set(1, new Unit(2, 2, 2_000, 2_900, "ko", "S1", ".", List.of(new Word(2_000, 2_900, ".")), null));
+        Structurer.Result r = Structurer.run(new FakeLlm(), in, null, f -> {});
+        assertEquals(List.of(List.of(1), List.of(3)), r.rows().rows().stream().map(UnitRow::unitIds).toList());
+        assertEquals(List.of(2), r.rows().ignoredUnitIds());
+    }
+
+    @Test
     void retriesWithLatestErrorThenAccepts() throws Exception {
         FakeLlm llm = new FakeLlm();
         int[] calls = { 0 };

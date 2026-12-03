@@ -73,6 +73,8 @@ PR마다 `Unreleased`에 한 줄씩 추가한다. 릴리스할 때 `Unreleased`�
 - `--enable-native-access`에 `javafx.media` 추가(영상 재생 시 native access 경고 제거)
 
 ### 수정
+- 내장 발로란트 용어집에 팀명 `바렐` → `VARREL` 추가(번역이 요원 이름으로 바꾸던 문제)
+- 5단계 구조화에서 기호·문장부호뿐인 구간을 대사 행 대신 무시 목록에 넣음(D-088, 저장된 프로젝트는 그대로)
 - 로컬 서버(`whisper-server`·`llama-server`) 요청을 HTTP/1.1로 고정. JDK HttpClient 기본 HTTP/2의 `Upgrade: h2c` 헤더에 cpp-httplib가 응답하지 않아 윈도우에서 STT가 타임아웃까지 멈추던 문제(`LocalServer.newLoopbackHttpClient`)
 - 모델 다운로드 본문 수신 시간 초과가 파일 열기·쓰기 시간까지 세던 문제(윈도우 실기 `ModelStoreTest` 실패). read()에서 막힌 시간만 잰다
 
