@@ -2,6 +2,7 @@ package koja.engine;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -142,7 +143,8 @@ public final class Translator {
     }
 
     /**
-     * 검증을 통과한 번역(batch 순서) 또는 null. 마지막 응답이 id는 맞고 일부 행만 번역 불량이면 그 행만 null인 목록이다. 컨텍스트 초과는 같은 요청을 다시 보내지 않고 그대로 던진다(D-067).
+     * 번역(batch 순서). 끝까지 검증을 통과하지 못한 행은 null이다. id·순서가 맞은 응답에서 통과한 행은 다음 시도가 깨져도(id 오류·출력 잘림·
+     * 재시도 문구로 인한 컨텍스트 초과) 남긴다(D-089). 첫 요청의 컨텍스트 초과는 같은 요청을 다시 보내지 않고 그대로 던진다(D-067).
      * 출력 잘림은 여러 행 묶음이면 검증 실패로 다시 묻고, 한 행이면 던진다.
      * st가 null이면 행 하나씩 묻는 대체 경로라 한 번만 묻고 통계를 세지 않는다.
      */
@@ -154,19 +156,24 @@ public final class Translator {
         List<Message> messages = base;
         List<String> ko = batch.stream().map(i -> rows.get(i).ko()).toList();
         int tries = st == null ? 1 : TRIES;
-        List<String> partial = null;
+        String[] passed = new String[ids.size()];
         for (int attempt = 0; attempt < tries; attempt++) {
             String error;
-            partial = null;
             try {
                 TranslationValidator.Parsed p = TranslationValidator.parse(
-                        llm.complete(Request.withSchema(messages, schema, MAX_TOKENS)).content(), ids, ko);
-                partial = p.ja();
+                        llm.complete(Request.withSchema(messages, schema, MAX_TOKENS)).content(), ids, ko, glossary);
                 if (p.error() == null) {
                     if (st != null && attempt == 0) {
                         st[1]++;
                     }
                     return p.ja();
+                }
+                if (p.ja() != null) {
+                    for (int k = 0; k < passed.length; k++) {
+                        if (p.ja().get(k) != null) {
+                            passed[k] = p.ja().get(k);
+                        }
+                    }
                 }
                 error = p.error();
             } catch (OutputTruncatedException e) {
@@ -175,6 +182,12 @@ public final class Translator {
                     throw e;
                 }
                 error = "出力が長さ制限で切れました。";
+            } catch (ContextLengthExceededException e) {
+                // 재시도 문구를 붙여 넘친 것이면 앞 응답에서 통과한 행을 살리고 나머지만 하나씩 묻게 한다.
+                if (Arrays.stream(passed).allMatch(Objects::isNull)) {
+                    throw e;
+                }
+                break;
             }
             if (st != null && attempt < tries - 1) {
                 st[2]++;
@@ -183,6 +196,6 @@ public final class Translator {
             retry.add(TranslationPrompts.retry(error, ids));
             messages = retry;
         }
-        return partial;
+        return Arrays.asList(passed);
     }
 }

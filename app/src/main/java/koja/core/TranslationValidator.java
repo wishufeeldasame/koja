@@ -38,10 +38,10 @@ public final class TranslationValidator {
     }
 
     /**
-     * {"items":[{"id","ja"}]}가 요청 id를 같은 순서로 한 번씩 담고 ja가 비지 않으며 번역 불량(rowError)이 없을 때만 받아들인다.
-     * ko는 ids와 같은 순서의 원문이다.
+     * {"items":[{"id","ja"}]}가 요청 id를 같은 순서로 한 번씩 담고 행마다 번역 불량(rowError)이 없을 때만 받아들인다.
+     * ko는 ids와 같은 순서의 원문, glossary는 프롬프트에 준 용어집이다.
      */
-    public static Parsed parse(String content, List<String> ids, List<String> ko) {
+    public static Parsed parse(String content, List<String> ids, List<String> ko, Glossary glossary) {
         JsonNode items;
         try {
             items = JSON.readTree(content).path("items");
@@ -64,15 +64,10 @@ public final class TranslationValidator {
         if (!got.equals(ids)) {
             return fail(idError(got, ids));
         }
-        for (int i = 0; i < ja.size(); i++) {
-            if (blank(ja.get(i))) {
-                return fail("행 " + ids.get(i) + "의 ja가 비었습니다.");
-            }
-        }
         List<String> errors = new ArrayList<>();
         String[] partial = ja.toArray(String[]::new);
         for (int i = 0; i < ja.size(); i++) {
-            String e = rowError(ko.get(i), ja.get(i));
+            String e = rowError(ko.get(i), ja.get(i), glossary);
             if (e != null) {
                 errors.add("행 " + ids.get(i) + "의 ja" + e);
                 partial[i] = null;
@@ -85,17 +80,34 @@ public final class TranslationValidator {
     }
 
     /**
-     * 번역 불량이면 이유, 아니면 null. 확실한 것만 본다(D-089): 한글이 남았거나(원문 복사·일부만 번역·한글을 인용한 해설문),
+     * 번역 불량이면 이유, 아니면 null. 확실한 것만 본다(D-089): 비었거나, 한글이 남았거나(원문 복사·일부만 번역·한글을 인용한 해설문),
      * 원문에 글자·숫자가 있는데 번역에 하나도 없는 것(`.`·`。`만 돌려줌). 라틴·숫자·괄호·※는 정당한 번역에도 나와 보지 않는다.
+     * 원문에 나온 용어의 용어집 표기는 한글이어도 지시대로 쓴 것이라 한글 검사에서 뺀다.
      */
-    static String rowError(String ko, String ja) {
-        if (ja.codePoints().anyMatch(c -> Character.UnicodeScript.of(c) == Character.UnicodeScript.HANGUL)) {
+    static String rowError(String ko, String ja, Glossary glossary) {
+        if (blank(ja)) {
+            return "가 비었습니다.";
+        }
+        String rest = ja;
+        for (Glossary.Term t : glossary.matching(ko)) {
+            rest = rest.replace(t.ja(), "");
+        }
+        if (rest.codePoints().anyMatch(c -> Character.UnicodeScript.of(c) == Character.UnicodeScript.HANGUL)) {
             return "에 한글이 남았습니다.";
         }
-        if (ja.codePoints().noneMatch(Character::isLetterOrDigit) && ko.codePoints().anyMatch(Character::isLetterOrDigit)) {
+        long koContent = ko.codePoints().filter(TranslationValidator::content).count();
+        // shortcut: 원문 글자 3개 이하를 머뭇거림으로 본다(추정), 실측에서 오탐·누락이 보이면 문턱을 고친다.
+        boolean hesitation = koContent <= 3 && (ja.contains("…") || ja.contains("‥") || ja.contains("..."));
+        if (koContent > 0 && ja.codePoints().noneMatch(TranslationValidator::content) && !hesitation) {
             return "에 글자가 없습니다.";
         }
         return null;
+    }
+
+    // 원 숫자(①)·로마 숫자(Ⅳ)는 isLetterOrDigit 밖이라 숫자 범주를 함께 본다.
+    private static boolean content(int c) {
+        int t = Character.getType(c);
+        return Character.isLetterOrDigit(c) || t == Character.LETTER_NUMBER || t == Character.OTHER_NUMBER;
     }
 
     /**
