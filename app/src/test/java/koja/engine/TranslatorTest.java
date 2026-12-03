@@ -8,12 +8,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Callable;
 import java.util.function.Function;
 import koja.core.Glossary;
 import koja.core.Project.Flag;
 import koja.core.Project.Row;
 import koja.core.Project.RowKind;
 import koja.core.Project.Speaker;
+import koja.engine.LlmClient.ContextLengthExceededException;
+import koja.engine.LlmClient.OutputTruncatedException;
 import koja.engine.LlmClient.Request;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.JsonNode;
@@ -137,6 +140,68 @@ class TranslatorTest {
         assertNull(r.rows().get(1).ja());
         assertEquals("訳r3", r.rows().get(2).ja());
         assertFalse(r.translations().containsKey("r2"));
+    }
+
+    @Test
+    void badRowInBatchIsAskedAloneAndOthersAreKept() throws Exception {
+        FakeLlm llm = new FakeLlm();
+        // 묶음에서는 r2에 한글이 남고 r3은 마침표뿐. 하나씩 물으면 r2는 고쳐지고 r3은 여전히 마침표뿐.
+        llm.reply = ids -> ids.size() > 1
+                ? reply(ids).replace("訳r2", "訳한글").replace("訳r3", "。")
+                : reply(ids).replace("訳r3", ".");
+
+        Translator.Result r = Translator.run(llm, lines(4), SPEAKERS, Glossary.EMPTY, f -> {});
+
+        // 묶음 2회 + r2·r3만 하나씩. 통과한 r1·r4는 다시 묻지 않는다.
+        assertEquals(List.of(List.of("r1", "r2", "r3", "r4"), List.of("r1", "r2", "r3", "r4"), List.of("r2"),
+                List.of("r3")), llm.requests.stream().map(TranslatorTest::ids).toList());
+        String retry = llm.requests.get(1).messages().getLast().content();
+        assertTrue(retry.contains("r2") && retry.contains("한글") && retry.contains("r3"));
+        assertEquals(new Translator.Stats(1, 0, 1, 1, 1), r.stats());
+        assertEquals("訳r1", r.rows().get(0).ja());
+        assertEquals("訳r2", r.rows().get(1).ja());
+        assertNull(r.rows().get(2).ja());
+        assertEquals("訳r4", r.rows().get(3).ja());
+        assertFalse(r.translations().containsKey("r3"));
+    }
+
+    @Test
+    void passedRowsSurviveBrokenRetry() throws Exception {
+        List<Callable<String>> broken = List.of(
+                () -> reply(List.of("r1")),
+                () -> "{\"items\":[{\"id\":\"r1\",\"ja\":\"\"},{\"id\":\"r2\",\"ja\":\"\"}]}",
+                () -> { throw new OutputTruncatedException("잘림", "", null); },
+                () -> { throw new ContextLengthExceededException("넘침", 9000, 8192); });
+        for (Callable<String> second : broken) {
+            // 첫 묶음 응답은 r2만 불량, 두 번째 묶음 응답은 깨짐. 하나씩 물으면 r1은 마침표뿐, r2는 정상.
+            FakeLlm llm = new FakeLlm() {
+                @Override
+                public Response complete(Request request) throws IOException {
+                    List<String> ids = ids(request);
+                    if (ids.size() == 1 || requests.isEmpty()) {
+                        String c = super.complete(request).content();
+                        return new Response(ids.size() == 1 ? c.replace("訳r1", ".") : c.replace("訳r2", "한글"), null,
+                                "stop");
+                    }
+                    requests.add(request);
+                    try {
+                        return new Response(second.call(), null, "stop");
+                    } catch (IOException e) {
+                        throw e;
+                    } catch (Exception e) {
+                        throw new AssertionError(e);
+                    }
+                }
+            };
+
+            Translator.Result r = Translator.run(llm, lines(2), SPEAKERS, Glossary.EMPTY, f -> {});
+
+            // r1은 첫 응답의 번역을 그대로 쓰고 다시 묻지 않는다. r2만 하나씩 묻는다.
+            assertEquals(List.of(List.of("r1", "r2"), List.of("r1", "r2"), List.of("r2")),
+                    llm.requests.stream().map(TranslatorTest::ids).toList());
+            assertEquals("訳r1", r.rows().get(0).ja());
+            assertEquals("訳r2", r.rows().get(1).ja());
+        }
     }
 
     @Test
