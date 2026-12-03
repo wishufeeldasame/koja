@@ -47,6 +47,23 @@ public final class StructuredRows {
         Building ja = null;
         for (Item it : items) {
             Unit u = units.get(it.id());
+            // IGNORE와 달리 만들던 행을 끊지 않는다. 기호뿐인 단위는 없는 것처럼 앞뒤를 묶는다(D-088).
+            if (!u.hasLetterOrDigit()) {
+                ignored.add(it.id());
+                // 다만 여기서 새 행을 시작한다던 표시는 남긴다. 그 분류가 쓰는 영역의 다음 단위가 새 행을 연다.
+                if (it.newRow()) {
+                    switch (it.action()) {
+                        case LINE, QUESTION_KO -> ko = null;
+                        case QUESTION_JA -> ja = null;
+                        case BOTH_JA_LINE -> {
+                            ko = null;
+                            ja = null;
+                        }
+                        case IGNORE -> { }
+                    }
+                }
+                continue;
+            }
             switch (effective(it.action(), u)) {
                 case IGNORE -> {
                     ignored.add(it.id());
@@ -93,11 +110,12 @@ public final class StructuredRows {
         return (action == Action.QUESTION_JA || action == Action.BOTH_JA_LINE) && !JAPANESE.equals(u.lang()) ? Action.LINE : action;
     }
 
-    /** 검증을 끝내 통과하지 못한 청크는 단위마다 LINE 한 행으로 남긴다(빠뜨리지 않기, D-032). */
+    /** 검증을 끝내 통과하지 못한 청크는 단위마다 LINE 한 행으로 남긴다(빠뜨리지 않기, D-032). 기호뿐인 단위는 무시(D-088). */
     public static Chunk fallback(List<Unit> chunk) {
         // LLM이 실제 한국어 발언인지 판단하지 않았으므로 비한국어 단위의 한국어 후보는 검수 표시를 단다(절대 규칙 2).
-        return new Chunk(chunk.stream().map(u -> new UnitRow(null, RowKind.LINE, List.of(u.id()),
-                KOREAN.equals(u.lang()) ? autoFlags(u) : union(autoFlags(u), List.of(Flag.TEXT_UNSURE)))).toList(), List.of());
+        return new Chunk(chunk.stream().filter(Unit::hasLetterOrDigit).map(u -> new UnitRow(null, RowKind.LINE, List.of(u.id()),
+                KOREAN.equals(u.lang()) ? autoFlags(u) : union(autoFlags(u), List.of(Flag.TEXT_UNSURE)))).toList(),
+                chunk.stream().filter(u -> !u.hasLetterOrDigit()).map(Unit::id).toList());
     }
 
     /**

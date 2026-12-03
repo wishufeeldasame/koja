@@ -846,6 +846,61 @@ class ReviewEditsTest {
     }
 
     @Test
+    void blocksMergeThatWouldReorderTextAroundRestoredSegment() {
+        Project base = sampleProject();
+        Row around = new Row("r1", RowKind.LINE, 4_150L, "S1", "앞 뒤", null, List.of(2, 4), List.of());
+        Project hidden = new Project(base.version(), base.source(), base.meta(), base.videoType(), base.speakers(),
+                base.sttSegments(), List.of(around), List.of(1, 3), base.glossary(), base.stages());
+        Project restored = ReviewEdits.restoreIgnoredSegment(hidden, 3);
+        assertEquals(List.of(List.of(2, 4), List.of(3)), restored.rows().stream().map(Row::segIds).toList());
+
+        assertFalse(RowSplitMerge.canMerge(restored.rows().get(0), restored.rows().get(1)));
+        IllegalArgumentException e =
+                assertThrows(IllegalArgumentException.class, () -> RowSplitMerge.mergeRows(restored, 0));
+        assertEquals(RowSplitMerge.OUT_OF_ORDER_MERGE, e.getMessage());
+
+        // 안내한 순서(되살린 행 숨기기 → 분리 → 되살리기)를 따르면 STT 순서로 병합된다.
+        Project split = RowSplitMerge.splitRow(ReviewEdits.hideRow(restored, 1), 0, 1, "앞", "뒤", null, null, null);
+        Project ordered = ReviewEdits.restoreIgnoredSegment(split, 3);
+        assertEquals(List.of(List.of(2), List.of(3), List.of(4)), ordered.rows().stream().map(Row::segIds).toList());
+        assertTrue(RowSplitMerge.canMerge(ordered.rows().get(0), ordered.rows().get(1)));
+    }
+
+    @Test
+    void blocksMergeThatWouldReorderClausesInsideOneSegment() {
+        Project base = sampleProject();
+        List<Unit> units = List.of(
+                new Unit(1, 2, 4_100, 4_600, "ko", "S1", "앞", List.of(new Word(4_150, 4_600, "앞")), null),
+                new Unit(2, 2, 4_700, 4_900, "ko", "S1", "…", List.of(new Word(4_700, 4_900, "…")), null),
+                new Unit(3, 2, 5_000, 5_500, "ko", "S1", "뒤", List.of(new Word(5_000, 5_500, "뒤")), null));
+        RowsResult rowsResult = new RowsResult(StageStore.CURRENT_VERSION, "llm", VideoType.FREE,
+                Map.of("S1", SpeakerRole.INTERVIEWEE), units,
+                List.of(new UnitRow("r1", RowKind.LINE, List.of(1, 3), List.of())), List.of(2));
+        Row around = new Row("r1", RowKind.LINE, 4_150L, "S1", "앞 뒤", null, List.of(2), List.of());
+        Project hidden = new Project(base.version(), base.source(), base.meta(), base.videoType(), base.speakers(),
+                base.sttSegments(), List.of(around), List.of(), base.glossary(), base.stages());
+        Project restored = ReviewEdits.restoreIgnoredUnit(hidden, 2, rowsResult);
+        assertEquals(List.of("r1", "ru2"), restored.rows().stream().map(Row::id).toList());
+
+        assertFalse(RowSplitMerge.canMerge(restored.rows().get(0), restored.rows().get(1), rowsResult));
+        assertThrows(IllegalArgumentException.class, () -> RowSplitMerge.mergeRows(restored, 0, rowsResult));
+
+        // 절 순서대로인 원래 행·되살린 행은 계속 병합된다.
+        RowsResult ordered = new RowsResult(StageStore.CURRENT_VERSION, "llm", VideoType.FREE,
+                rowsResult.speakerRoles(), units,
+                List.of(new UnitRow("r1", RowKind.LINE, List.of(1), List.of()),
+                        new UnitRow("r2", RowKind.LINE, List.of(3), List.of())), List.of(2));
+        Row last = new Row("r2", RowKind.LINE, 5_000L, "S1", "뒤", null, List.of(2), List.of());
+        Row head = new Row("r1", RowKind.LINE, 4_150L, "S1", "앞", null, List.of(2), List.of());
+        assertTrue(RowSplitMerge.canMerge(head, restored.rows().get(1), ordered));
+        assertTrue(RowSplitMerge.canMerge(restored.rows().get(1), last, ordered));
+        assertTrue(RowSplitMerge.canMerge(head, last, ordered));
+        // 같은 구간을 분리한 행은 rows.json에서 절을 찾지 못해도 병합된다.
+        Project split = RowSplitMerge.splitRow(hidden, 0, 0, "앞", "뒤", null, null, rowsResult);
+        assertTrue(RowSplitMerge.canMerge(split.rows().get(0), split.rows().get(1), rowsResult));
+    }
+
+    @Test
     void mergesAdjacentQuestionJaRowsWithoutStartMsOrSpeaker() {
         Project base = sampleProject();
         Project twoQuestions = new Project(

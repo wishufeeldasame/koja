@@ -1,6 +1,7 @@
 package koja.ui;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
@@ -186,12 +187,37 @@ final class RowSplitMerge {
                 project.ignoredSegIds());
     }
 
+    static final String OUT_OF_ORDER_MERGE =
+            "STT 구간 순서가 엇갈려 병합하면 본문 순서가 뒤바뀝니다. 사이에 되살린 행을 다시 숨기고, 묶인 행을 먼저 분리한 뒤 되살리세요";
+
+    /**
+     * 앞 행에 뒤 행보다 나중 구간·절이 있으면(비연속 행 사이를 되살린 경우, D-088) 본문을 이어 붙일 수 없다.
+     * 절 순서는 두 행의 절을 rows.json에서 모두 찾을 때만 본다.
+     */
+    static boolean isOutOfSttOrder(Row first, Row second, RowsResult rowsResult) {
+        return isAfter(first.segIds(), second.segIds())
+                || isAfter(unitIds(first, rowsResult), unitIds(second, rowsResult));
+    }
+
+    private static List<Integer> unitIds(Row row, RowsResult rowsResult) {
+        return ReviewEdits.findMatchingUnits(row, rowsResult).stream().map(Unit::id).toList();
+    }
+
+    private static boolean isAfter(List<Integer> first, List<Integer> second) {
+        return !first.isEmpty() && !second.isEmpty() && Collections.max(first) > Collections.min(second);
+    }
+
     /** 인접한 두 행을 병합할 수 있는지 확인한다. QUESTION_JA와 한국어 행은 열 구조가 달라 합칠 수 없다. */
     static boolean canMerge(Row first, Row second) {
+        return canMerge(first, second, null);
+    }
+
+    static boolean canMerge(Row first, Row second, RowsResult rowsResult) {
         if (first == null || second == null) {
             return false;
         }
-        return (first.kind() == RowKind.QUESTION_JA) == (second.kind() == RowKind.QUESTION_JA);
+        return (first.kind() == RowKind.QUESTION_JA) == (second.kind() == RowKind.QUESTION_JA)
+                && !isOutOfSttOrder(first, second, rowsResult);
     }
 
     /**
@@ -199,13 +225,20 @@ final class RowSplitMerge {
      * segIds는 오름차순 합집합을 유지하고, startMs는 두 행 중 이른 시각(QUESTION_JA는 null)을 쓴다.
      */
     static Project mergeRows(Project project, int firstIndex) {
+        return mergeRows(project, firstIndex, null);
+    }
+
+    static Project mergeRows(Project project, int firstIndex, RowsResult rowsResult) {
         Objects.requireNonNull(project, "project");
         if (firstIndex < 0 || firstIndex + 1 >= project.rows().size()) {
             throw new IllegalArgumentException("병합할 인접 행이 없습니다: " + firstIndex);
         }
         Row first = project.rows().get(firstIndex);
         Row second = project.rows().get(firstIndex + 1);
-        if (!canMerge(first, second)) {
+        if (isOutOfSttOrder(first, second, rowsResult)) {
+            throw new IllegalArgumentException(OUT_OF_ORDER_MERGE);
+        }
+        if (!canMerge(first, second, rowsResult)) {
             throw new IllegalArgumentException("일본어 질문(QUESTION_JA)과 한국어 행은 병합할 수 없습니다");
         }
         boolean questionJa = first.kind() == RowKind.QUESTION_JA;

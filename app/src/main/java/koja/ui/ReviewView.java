@@ -192,7 +192,7 @@ final class ReviewView extends SplitPane {
             toggleSpeaker.setDisable(item.kind() == RowKind.QUESTION_JA);
             clearAll.setDisable(item.flags().isEmpty());
             boolean canMergeNext = idx + 1 < project.rows().size()
-                    && RowSplitMerge.canMerge(item, project.rows().get(idx + 1));
+                    && RowSplitMerge.canMerge(item, project.rows().get(idx + 1), rowsResult);
             merge.setDisable(!canMergeNext);
             hide.setDisable(!ReviewEdits.canHideRow(project, idx, rowsResult));
         });
@@ -296,8 +296,12 @@ final class ReviewView extends SplitPane {
                 : new Tooltip("다른 행과 STT 구간을 공유하거나 연결된 구간이 없어 숨길 수 없습니다"));
         flagMenu.setDisable(!hasSelection);
         boolean canMerge = hasSelection && idx + 1 < project.rows().size()
-                && RowSplitMerge.canMerge(project.rows().get(idx), project.rows().get(idx + 1));
+                && RowSplitMerge.canMerge(project.rows().get(idx), project.rows().get(idx + 1), rowsResult);
         mergeButton.setDisable(!canMerge);
+        mergeButton.setTooltip(hasSelection && idx + 1 < project.rows().size()
+                && RowSplitMerge.isOutOfSttOrder(project.rows().get(idx), project.rows().get(idx + 1), rowsResult)
+                ? new Tooltip(RowSplitMerge.OUT_OF_ORDER_MERGE)
+                : null);
         if (hasSelection) {
             Row selected = project.rows().get(idx);
             toggleSpeakerFlagItem.setDisable(selected.kind() == RowKind.QUESTION_JA);
@@ -334,8 +338,8 @@ final class ReviewView extends SplitPane {
             return;
         }
         commitActiveEdit();
-        if (RowSplitMerge.canMerge(project.rows().get(idx), project.rows().get(idx + 1))) {
-            applyEdit(RowSplitMerge.mergeRows(project, idx), idx);
+        if (RowSplitMerge.canMerge(project.rows().get(idx), project.rows().get(idx + 1), rowsResult)) {
+            applyEdit(RowSplitMerge.mergeRows(project, idx, rowsResult), idx);
         }
     }
 

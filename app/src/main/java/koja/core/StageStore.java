@@ -43,6 +43,15 @@ public final class StageStore {
         public boolean hasKoCandidate() {
             return ko != null && !ko.text().isBlank();
         }
+
+        /** 원문이나 한국어 후보에 글자·숫자가 하나라도 있는지. 없으면(기호·문장부호만) 대사 행으로 만들지 않는다(D-088). */
+        public boolean hasLetterOrDigit() {
+            return hasLetterOrDigit(text) || ko != null && hasLetterOrDigit(ko.text());
+        }
+
+        private static boolean hasLetterOrDigit(String s) {
+            return s != null && s.codePoints().anyMatch(Character::isLetterOrDigit);
+        }
     }
 
     /** 구조화 행. 내용은 단위 id로만 가리키고 텍스트·시간은 투영할 때 단위에서 가져온다. */

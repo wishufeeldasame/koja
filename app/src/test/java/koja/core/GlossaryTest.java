@@ -28,6 +28,7 @@ class GlossaryTest {
         assertEquals("valorant", g.id());
         assertEquals("VALORANT", g.name());
         assertTrue(g.terms().stream().anyMatch(t -> t.ko().equals("스파이크") && t.ja().equals("スパイク")));
+        assertEquals(List.of("VARREL"), g.matching("바렐 상대로").stream().map(Glossary.Term::ja).toList());
     }
 
     @Test
