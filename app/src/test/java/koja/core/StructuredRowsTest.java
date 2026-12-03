@@ -58,6 +58,16 @@ class StructuredRowsTest {
     }
 
     @Test
+    void newQuestionMarkedOnSymbolOnlyUnitCarriesToNextQuestionUnit() {
+        Map<Integer, Unit> units = map(unit(1, 1, 0, "S1", "ja", "質問", null), unit(2, 2, 1_000, "S1", "ja", "「", null),
+                unit(3, 3, 2_000, "S1", "ja", "次の質問", null));
+        Chunk out = StructuredRows.toRows(List.of(item(1, Action.QUESTION_JA, true), item(2, Action.QUESTION_JA, true),
+                item(3, Action.QUESTION_JA, false)), units);
+        assertEquals(List.of(row(RowKind.QUESTION_JA, List.of(), 1), row(RowKind.QUESTION_JA, List.of(), 3)), out.rows());
+        assertEquals(List.of(2), out.ignored());
+    }
+
+    @Test
     void anyLetterOrDigitOnEitherSideKeepsTheUnit() {
         for (String text : List.of("가", "ㅋ", "あ", "ー", "漢", "a", "7", "７", "𠮷", "- 1 -")) {
             assertTrue(unit(1, 1, 0, "S1", "ko", text, null).hasLetterOrDigit(), text);

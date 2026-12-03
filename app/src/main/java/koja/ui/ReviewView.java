@@ -298,6 +298,10 @@ final class ReviewView extends SplitPane {
         boolean canMerge = hasSelection && idx + 1 < project.rows().size()
                 && RowSplitMerge.canMerge(project.rows().get(idx), project.rows().get(idx + 1));
         mergeButton.setDisable(!canMerge);
+        mergeButton.setTooltip(hasSelection && idx + 1 < project.rows().size()
+                && RowSplitMerge.isOutOfSttOrder(project.rows().get(idx), project.rows().get(idx + 1))
+                ? new Tooltip(RowSplitMerge.OUT_OF_ORDER_MERGE)
+                : null);
         if (hasSelection) {
             Row selected = project.rows().get(idx);
             toggleSpeakerFlagItem.setDisable(selected.kind() == RowKind.QUESTION_JA);

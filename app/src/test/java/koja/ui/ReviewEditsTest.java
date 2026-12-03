@@ -846,6 +846,27 @@ class ReviewEditsTest {
     }
 
     @Test
+    void blocksMergeThatWouldReorderTextAroundRestoredSegment() {
+        Project base = sampleProject();
+        Row around = new Row("r1", RowKind.LINE, 4_150L, "S1", "앞 뒤", null, List.of(2, 4), List.of());
+        Project hidden = new Project(base.version(), base.source(), base.meta(), base.videoType(), base.speakers(),
+                base.sttSegments(), List.of(around), List.of(1, 3), base.glossary(), base.stages());
+        Project restored = ReviewEdits.restoreIgnoredSegment(hidden, 3);
+        assertEquals(List.of(List.of(2, 4), List.of(3)), restored.rows().stream().map(Row::segIds).toList());
+
+        assertFalse(RowSplitMerge.canMerge(restored.rows().get(0), restored.rows().get(1)));
+        IllegalArgumentException e =
+                assertThrows(IllegalArgumentException.class, () -> RowSplitMerge.mergeRows(restored, 0));
+        assertEquals(RowSplitMerge.OUT_OF_ORDER_MERGE, e.getMessage());
+
+        // 안내한 순서(되살린 행 숨기기 → 분리 → 되살리기)를 따르면 STT 순서로 병합된다.
+        Project split = RowSplitMerge.splitRow(ReviewEdits.hideRow(restored, 1), 0, 1, "앞", "뒤", null, null, null);
+        Project ordered = ReviewEdits.restoreIgnoredSegment(split, 3);
+        assertEquals(List.of(List.of(2), List.of(3), List.of(4)), ordered.rows().stream().map(Row::segIds).toList());
+        assertTrue(RowSplitMerge.canMerge(ordered.rows().get(0), ordered.rows().get(1)));
+    }
+
+    @Test
     void mergesAdjacentQuestionJaRowsWithoutStartMsOrSpeaker() {
         Project base = sampleProject();
         Project twoQuestions = new Project(

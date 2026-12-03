@@ -50,6 +50,10 @@ public final class StructuredRows {
             // IGNORE와 달리 만들던 행을 끊지 않는다. 기호뿐인 단위는 없는 것처럼 앞뒤를 묶는다(D-088).
             if (!u.hasLetterOrDigit()) {
                 ignored.add(it.id());
+                // 다만 여기서 시작한다던 새 질문은 다음 질문 단위가 새 행으로 연다.
+                if (it.newRow() && (it.action() == Action.QUESTION_JA || it.action() == Action.BOTH_JA_LINE)) {
+                    ja = null;
+                }
                 continue;
             }
             switch (effective(it.action(), u)) {

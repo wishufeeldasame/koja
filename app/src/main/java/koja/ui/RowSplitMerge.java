@@ -1,6 +1,7 @@
 package koja.ui;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
@@ -186,12 +187,22 @@ final class RowSplitMerge {
                 project.ignoredSegIds());
     }
 
+    static final String OUT_OF_ORDER_MERGE =
+            "STT 구간 순서가 엇갈려 병합하면 본문 순서가 뒤바뀝니다. 사이에 되살린 행을 다시 숨기고, 묶인 행을 먼저 분리한 뒤 되살리세요";
+
+    /** 앞 행에 뒤 행보다 나중 구간이 있으면(비연속 행 사이 구간을 되살린 경우, D-088) 본문을 이어 붙일 수 없다. */
+    static boolean isOutOfSttOrder(Row first, Row second) {
+        return !first.segIds().isEmpty() && !second.segIds().isEmpty()
+                && Collections.max(first.segIds()) > Collections.min(second.segIds());
+    }
+
     /** 인접한 두 행을 병합할 수 있는지 확인한다. QUESTION_JA와 한국어 행은 열 구조가 달라 합칠 수 없다. */
     static boolean canMerge(Row first, Row second) {
         if (first == null || second == null) {
             return false;
         }
-        return (first.kind() == RowKind.QUESTION_JA) == (second.kind() == RowKind.QUESTION_JA);
+        return (first.kind() == RowKind.QUESTION_JA) == (second.kind() == RowKind.QUESTION_JA)
+                && !isOutOfSttOrder(first, second);
     }
 
     /**
@@ -205,6 +216,9 @@ final class RowSplitMerge {
         }
         Row first = project.rows().get(firstIndex);
         Row second = project.rows().get(firstIndex + 1);
+        if (isOutOfSttOrder(first, second)) {
+            throw new IllegalArgumentException(OUT_OF_ORDER_MERGE);
+        }
         if (!canMerge(first, second)) {
             throw new IllegalArgumentException("일본어 질문(QUESTION_JA)과 한국어 행은 병합할 수 없습니다");
         }
