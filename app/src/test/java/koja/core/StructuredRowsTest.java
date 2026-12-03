@@ -47,7 +47,7 @@ class StructuredRowsTest {
                 unit(3, 3, 2_000, "S1", "ja", "質問", null), unit(4, 4, 3_000, "S1", "ko", "앞 조각", null),
                 unit(5, 5, 4_000, "S1", "ko", "…♪。", null), unit(6, 6, 5_000, "S1", "ko", "뒤 조각", null));
         Chunk out = StructuredRows.toRows(List.of(item(1, Action.QUESTION_JA, true), item(2, Action.IGNORE, true),
-                item(3, Action.QUESTION_JA, false), item(4, Action.LINE, true), item(5, Action.LINE, true),
+                item(3, Action.QUESTION_JA, false), item(4, Action.LINE, true), item(5, Action.LINE, false),
                 item(6, Action.LINE, false)), units);
         assertEquals(List.of(row(RowKind.QUESTION_JA, List.of(), 1, 3), row(RowKind.LINE, List.of(), 4, 6)), out.rows());
         assertEquals(List.of(2, 5), out.ignored());
@@ -65,6 +65,22 @@ class StructuredRowsTest {
                 item(3, Action.QUESTION_JA, false)), units);
         assertEquals(List.of(row(RowKind.QUESTION_JA, List.of(), 1), row(RowKind.QUESTION_JA, List.of(), 3)), out.rows());
         assertEquals(List.of(2), out.ignored());
+    }
+
+    @Test
+    void newRowMarkedOnSymbolOnlyUnitCarriesForEveryRowKind() {
+        Map<Integer, Unit> ko = map(unit(1, 1, 0, "S1", "ko", "질문", null), unit(2, 2, 1_000, "S1", "ko", "「", null),
+                unit(3, 3, 2_000, "S1", "ko", "다음 질문", null));
+        for (Action action : List.of(Action.LINE, Action.QUESTION_KO)) {
+            Chunk out = StructuredRows.toRows(List.of(item(1, action, true), item(2, action, true), item(3, action, false)), ko);
+            assertEquals(List.of(List.of(1), List.of(3)), out.rows().stream().map(UnitRow::unitIds).toList(), action.name());
+            assertEquals(List.of(2), out.ignored());
+        }
+        Map<Integer, Unit> ja = map(unit(1, 1, 0, "S1", "ja", "質問", "질문"), unit(2, 2, 1_000, "S1", "ja", "「", null),
+                unit(3, 3, 2_000, "S1", "ja", "次", "다음"));
+        Chunk both = StructuredRows.toRows(List.of(item(1, Action.BOTH_JA_LINE, true), item(2, Action.BOTH_JA_LINE, true),
+                item(3, Action.QUESTION_JA, false)), ja);
+        assertEquals(List.of(List.of(1), List.of(1), List.of(3)), both.rows().stream().map(UnitRow::unitIds).toList());
     }
 
     @Test
