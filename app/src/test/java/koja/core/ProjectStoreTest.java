@@ -137,4 +137,36 @@ class ProjectStoreTest {
 
         assertThrows(IOException.class, () -> ProjectStore.load(file));
     }
+
+    @Test
+    void saveIfUnchangedUpdatesStampAndDetectsExternalModificationOrDeletion() throws IOException {
+        Path file = tmp.resolve("충돌 테스트").resolve("project.json");
+        Project original = sample();
+        String stamp0 = ProjectStore.saveReturningStamp(original, file);
+
+        ProjectStore.Loaded loaded = ProjectStore.loadWithStamp(file);
+        assertEquals(original, loaded.project());
+        assertEquals(stamp0, loaded.sha256());
+
+        Project editedA = new Project(original.version(), original.source(), new Project.Meta("수정 A", "", List.of()),
+                original.videoType(), original.speakers(), original.sttSegments(), original.rows(),
+                original.ignoredSegIds(), original.glossary(), original.stages());
+        String stamp1 = ProjectStore.saveIfUnchanged(editedA, file, stamp0);
+        assertEquals(editedA, ProjectStore.load(file));
+
+        // 이전 지문(stamp0)으로 덮어쓰려 하면 충돌 예외가 나고 수정 A가 그대로 남는다.
+        Project editedB = new Project(original.version(), original.source(), new Project.Meta("수정 B", "", List.of()),
+                original.videoType(), original.speakers(), original.sttSegments(), original.rows(),
+                original.ignoredSegIds(), original.glossary(), original.stages());
+        assertThrows(ProjectStore.ConflictException.class, () -> ProjectStore.saveIfUnchanged(editedB, file, stamp0));
+        assertEquals("수정 A", ProjectStore.load(file).meta().title());
+
+        // 최신 지문(stamp1)으로는 정상 저장된다.
+        String stamp2 = ProjectStore.saveIfUnchanged(editedB, file, stamp1);
+        assertEquals("수정 B", ProjectStore.load(file).meta().title());
+
+        // 파일이 사라졌으면 충돌로 거부한다.
+        Files.delete(file);
+        assertThrows(ProjectStore.ConflictException.class, () -> ProjectStore.saveIfUnchanged(editedA, file, stamp2));
+    }
 }

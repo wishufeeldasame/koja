@@ -6,6 +6,7 @@ PR마다 `Unreleased`에 한 줄씩 추가한다. 릴리스할 때 `Unreleased`�
 ## Unreleased
 
 ### 추가
+- 처리 창(`koja.ui.PipelineDialog`) 7단계 번역·설정 용어집 연결(D-080·D-081·D-087): 구조화와 같은 `Opener<LlmClient>`로 `llama-server` 세션을 이어 써 한국어 행(`LINE`·`QUESTION_KO`)의 빈 `ja`를 채우고, 설정(`AppSettings`)의 LLM 모델·용어집(`LocalEngines.glossaryDir()`)을 번역 단계에 반영(`Pipeline.run` 설정 용어집 오버로드, 번역 전 용어집 사전 검증·번역 단독 이어 하기 LLM 필요 판정·가져오기 `translation.json` 덮어쓰기 방지, `ProjectLock` + `ProjectStore` SHA-256 지문으로 검수 저장과 파이프라인 저장 간 충돌 감지 포함)
 - 앱 전역 설정(`koja.runtime.AppSettings`, `koja.ui.SettingsDialog`, D-082): `<데이터 폴더>/settings.json` 원자적 저장·로드(미지 필드 내성·손상 시 기본값 폴백), 파일 → 설정…(Ctrl/Cmd+,)에서 로컬 LLM 모델(Gemma 4 E4B 기본 / 26B 선택)·게임 용어집(`valorant` 기본 / 사용 안 함)·단계별 로컬/외부 엔진 선택 골격(외부 API는 M6 예정) 설정
 - 검수 화면 확장(`koja.ui.ReviewView`, `ReviewEdits`, `RowSplitMerge`, `HiddenSegmentsPane`, `SpeakerDialog`, `RowSplitDialog`, `ReviewCells`, `VideoPlayerPane`): D-033 숨긴 구간(`ignoredSegIds`) 접기/펼치기 패널·행 되살리기·행 숨기기, 화자 일괄 편집(이름·확정 여부 변경 시 해당 행 표시 및 `SPEAKER_UNSURE` 갱신·화자 추가), 행 종류(`LINE`·`QUESTION_KO`·`QUESTION_JA`)·화자·플래그(`SPEAKER_UNSURE`·`TEXT_UNSURE`) 개별 토글/해제·행 분리·인접 행 병합·영상 유형 수동 지정 및 단위 테스트
 - 처리 창(`koja.ui.PipelineDialog`) 5단계 구조화 LLM 연결(D-074·D-078·D-082): 설정에서 고른 `LlamaModel`과 윈도우 `llama`·`cuda` 엔진 다운로드 확인·진행률 통합, `Pipeline.run` LLM 연결 및 구조화 단계 라벨·취소/이어 하기 반영

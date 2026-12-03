@@ -3,6 +3,7 @@ package koja.ui;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -23,10 +24,12 @@ import koja.core.Project;
 import koja.core.ProjectFiles;
 import koja.core.ProjectStore;
 import koja.runtime.AppSettings;
+import koja.runtime.ProjectLock;
 
 public final class KojaApp extends Application {
     private final ReviewView review = new ReviewView();
     private Stage stage;
+    private String projectStamp;
 
     @Override
     public void start(Stage stage) {
@@ -45,7 +48,7 @@ public final class KojaApp extends Application {
         MenuItem settings = new MenuItem("설정…");
         settings.setAccelerator(KeyCombination.keyCombination("Shortcut+,"));
         settings.setOnAction(e -> SettingsDialog.show(stage));
-        MenuItem process = new MenuItem("전사·화자 구분·구조화 실행");
+        MenuItem process = new MenuItem("전사·화자 구분·구조화·번역 실행");
         process.setAccelerator(KeyCombination.keyCombination("Shortcut+R"));
         process.setOnAction(e -> processOpen());
         MenuBar menus = new MenuBar(
@@ -88,7 +91,8 @@ public final class KojaApp extends Application {
 
     private void open(Path file) {
         try {
-            show(ProjectStore.load(file), file);
+            ProjectStore.Loaded loaded = loadProject(file);
+            show(loaded.project(), file, loaded.sha256());
         } catch (IOException | RuntimeException e) {
             error("열 수 없습니다", e);
         }
@@ -119,13 +123,14 @@ public final class KojaApp extends Application {
         Path dir = chosenDir.toPath();
         Path file = dir.resolve(ProjectFiles.PROJECT);
         // 다른 영상의 프로젝트나 프록시를 덮어쓰지 않는다.
-        // 가져오기 뒤 처리가 stt.json·diar.json·rows.json을 쓰므로 그것도 본다.
+        // 가져오기 뒤 처리가 stt.json·diar.json·rows.json·translation.json을 쓰므로 그것도 본다.
         if (Files.exists(file) || Files.exists(dir.resolve(ProjectFiles.PROXY))
                 || Files.exists(dir.resolve(ProjectFiles.AUDIO)) || Files.exists(dir.resolve(ProjectFiles.STT))
-                || Files.exists(dir.resolve(ProjectFiles.DIAR)) || Files.exists(dir.resolve(ProjectFiles.ROWS))) {
+                || Files.exists(dir.resolve(ProjectFiles.DIAR)) || Files.exists(dir.resolve(ProjectFiles.ROWS))
+                || Files.exists(dir.resolve(ProjectFiles.TRANSLATION))) {
             error("가져올 수 없습니다", new IOException("project.json, " + ProjectFiles.PROXY + ", " + ProjectFiles.AUDIO + ", "
-                    + ProjectFiles.STT + ", " + ProjectFiles.DIAR + ", " + ProjectFiles.ROWS
-                    + " 중 하나가 이미 있는 폴더입니다. 빈 폴더를 고르세요."));
+                    + ProjectFiles.STT + ", " + ProjectFiles.DIAR + ", " + ProjectFiles.ROWS + ", "
+                    + ProjectFiles.TRANSLATION + " 중 하나가 이미 있는 폴더입니다. 빈 폴더를 고르세요."));
             return;
         }
         Path source = video.toPath().toAbsolutePath();
@@ -138,16 +143,15 @@ public final class KojaApp extends Application {
                     new Project.Meta(name.contains(".") ? name.substring(0, name.lastIndexOf('.')) : name, "", List.of()),
                     null, List.of(), List.of(), List.of(), List.of(), glossary,
                     Map.of("import", new Project.Stage("ffmpeg", true)));
+            String stamp;
             try {
-                ProjectStore.save(project, file);
+                stamp = saveImportedProject(project, file);
+            } catch (ProjectStore.ConflictException e) {
+                deleteImportedMedia(dir);
+                error("저장 충돌", e);
+                return;
             } catch (IOException e) {
-                // 프로젝트 없이 남으면 같은 폴더로 다시 가져올 수 없다. 이번 가져오기가 만든 파일이다(위에서 없음을 확인).
-                try {
-                    Files.deleteIfExists(dir.resolve(ProjectFiles.AUDIO));
-                    Files.deleteIfExists(dir.resolve(ProjectFiles.PROXY));
-                } catch (IOException ignored) {
-                    // 저장 실패를 알리는 것이 먼저다.
-                }
+                deleteImportedMedia(dir);
                 error("저장할 수 없습니다", e);
                 return;
             }
@@ -158,7 +162,7 @@ public final class KojaApp extends Application {
                 alert.setHeaderText("프록시 영상을 만들지 못했습니다");
                 alert.showAndWait();
             }
-            show(project, file);
+            show(project, file, stamp);
             process(file);
         }, e -> error("가져오기에 실패했습니다", e instanceof Exception ex ? ex : new IOException(e)));
     }
@@ -177,7 +181,7 @@ public final class KojaApp extends Application {
     }
 
     private void process(Path file) {
-        PipelineDialog.run(stage, file, project -> show(project, file), () -> open(file));
+        PipelineDialog.run(stage, file, project -> open(file), () -> open(file));
     }
 
     private void createDummy() {
@@ -208,13 +212,14 @@ public final class KojaApp extends Application {
             return;
         }
         Project project = DummyProject.create(video.toPath());
+        String stamp;
         try {
-            ProjectStore.save(project, file);
+            stamp = saveNewProject(project, file);
         } catch (IOException e) {
             error("저장할 수 없습니다", e);
             return;
         }
-        show(project, file);
+        show(project, file, stamp);
     }
 
     private void save() {
@@ -224,15 +229,72 @@ public final class KojaApp extends Application {
             return;
         }
         try {
-            ProjectStore.save(edited, review.file());
+            projectStamp = saveReview(edited, review.file(), projectStamp);
             review.markSaved(edited);
+        } catch (ProjectStore.ConflictException e) {
+            error("저장 충돌", e);
         } catch (IOException e) {
             error("저장할 수 없습니다", e);
         }
     }
 
-    private void show(Project project, Path file) {
+    /** 프로젝트 쓰기 잠금 안에서 project.json과 저장 충돌 판정용 지문을 함께 읽는다. */
+    static ProjectStore.Loaded loadProject(Path file) throws IOException {
+        try (ProjectLock ignored = ProjectLock.acquire(file)) {
+            return ProjectStore.loadWithStamp(file);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("프로젝트 열기 대기가 취소되었습니다", e);
+        }
+    }
+
+    /** 파이프라인과 같은 프로젝트 쓰기 잠금 안에서, 읽은 뒤 디스크가 바뀌지 않았을 때만 검수 편집을 저장한다(D-087). */
+    static String saveReview(Project edited, Path file, String expectedStamp) throws IOException {
+        try (ProjectLock ignored = ProjectLock.acquire(file)) {
+            return ProjectStore.saveIfUnchanged(edited, file, expectedStamp);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("저장 대기가 취소되었습니다", e);
+        }
+    }
+
+    /** 가져오기 전용 저장: ffmpeg 변환 도중 같은 폴더에 project.json이 새로 생겼으면 덮지 않고 충돌로 알린다(D-087). */
+    static String saveImportedProject(Project project, Path file) throws IOException {
+        try (ProjectLock ignored = ProjectLock.acquire(file)) {
+            if (Files.exists(file, LinkOption.NOFOLLOW_LINKS)) {
+                throw new ProjectStore.ConflictException(
+                        "가져오기 도중 같은 폴더에 " + ProjectFiles.PROJECT
+                                + "이(가) 새로 생겨 저장할 수 없습니다. 기존 프로젝트를 보존했습니다: " + file);
+            }
+            return ProjectStore.saveReturningStamp(project, file);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("저장 대기가 취소되었습니다", e);
+        }
+    }
+
+    private static void deleteImportedMedia(Path dir) {
+        // 프로젝트 없이 남으면 같은 폴더로 다시 가져올 수 없고 기존 더미의 재생 영상에도 영향을 준다. 이번 가져오기가 만든 파일이다.
+        try {
+            Files.deleteIfExists(dir.resolve(ProjectFiles.AUDIO));
+            Files.deleteIfExists(dir.resolve(ProjectFiles.PROXY));
+        } catch (IOException ignored) {
+            // 저장 실패·충돌을 알리는 것이 먼저다.
+        }
+    }
+
+    private static String saveNewProject(Project project, Path file) throws IOException {
+        try (ProjectLock ignored = ProjectLock.acquire(file)) {
+            return ProjectStore.saveReturningStamp(project, file);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("저장 대기가 취소되었습니다", e);
+        }
+    }
+
+    private void show(Project project, Path file, String stamp) {
         review.show(project, file);
+        this.projectStamp = stamp;
         stage.setTitle("koja - " + file.toAbsolutePath());
     }
 

@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -23,6 +24,7 @@ import koja.core.StageStore;
 import koja.core.StageStore.DiarResult;
 import koja.core.StageStore.SttResult;
 import koja.core.StageStore.Turn;
+import koja.runtime.ProjectLock;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -595,5 +597,248 @@ class PipelineTest {
         Files.delete(file.resolveSibling(ProjectFiles.ROWS));
 
         assertTrue(Pipeline.rebuildsRows(file, p));
+    }
+
+    @Test
+    void settingsGlossaryOverridesProjectGlossaryAndRecordsBothFiles() throws Exception {
+        Path file = newProject(List.of());
+        Project p0 = ProjectStore.load(file);
+        ProjectStore.save(new Project(p0.version(), p0.source(), p0.meta(), p0.videoType(), p0.speakers(),
+                p0.sttSegments(), p0.rows(), p0.ignoredSegIds(), "valorant", p0.stages()), file);
+        Path glossaryDir = tmp.resolve("사용자 용어집");
+        Files.createDirectories(glossaryDir);
+        Files.writeString(glossaryDir.resolve("custom-game.json"),
+                "{\"version\":1,\"id\":\"custom-game\",\"name\":\"Custom\",\"terms\":[{\"ko\":\"가\",\"ja\":\"ガ\"}]}",
+                StandardCharsets.UTF_8);
+
+        List<String> prompts = new ArrayList<>();
+        Pipeline.Opener<LlmClient> shared = () -> {
+            LlmClient base = fakeSharedLlm();
+            return new LlmClient() {
+                public String name() { return base.name(); }
+                public Response complete(Request request) throws IOException, InterruptedException {
+                    if (request.jsonSchema().contains("\"ja\"")) {
+                        prompts.add(request.messages().stream().map(Message::content).reduce("", (a, b) -> a + "\n" + b));
+                    }
+                    return base.complete(request);
+                }
+                public void close() throws IOException { base.close(); }
+            };
+        };
+
+        Project p = Pipeline.run(file, FakeStt::new, FakeDiar::new, shared, shared, "custom-game", glossaryDir, (s, f) -> {});
+
+        assertEquals(List.of("open stt", "close stt", "open diar", "close diar", "open llm", "close llm"), log);
+        assertEquals("custom-game", p.glossary());
+        assertEquals("custom-game", ProjectStore.load(file).glossary());
+        StageStore.TranslationResult t = StageStore.loadTranslation(file.resolveSibling(ProjectFiles.TRANSLATION));
+        assertEquals("custom-game", t.glossary());
+        assertTrue(prompts.stream().anyMatch(text -> text.contains("가") && text.contains("ガ")));
+    }
+
+    @Test
+    void blankSettingsGlossaryDisablesGlossaryAndSkippedTranslationKeepsExistingGlossary() throws Exception {
+        Path file = newProject(List.of());
+        Project p0 = ProjectStore.load(file);
+        ProjectStore.save(new Project(p0.version(), p0.source(), p0.meta(), p0.videoType(), p0.speakers(),
+                p0.sttSegments(), p0.rows(), p0.ignoredSegIds(), "valorant", p0.stages()), file);
+        Pipeline.Opener<LlmClient> shared = this::fakeSharedLlm;
+
+        Project translated = Pipeline.run(file, FakeStt::new, FakeDiar::new, shared, shared, "", tmp.resolve("용어집"),
+                (s, f) -> {});
+
+        assertNull(translated.glossary());
+        assertNull(StageStore.loadTranslation(file.resolveSibling(ProjectFiles.TRANSLATION)).glossary());
+
+        // 번역이 이미 완료됐으면 다른 설정 용어집으로 다시 실행해도 번역과 기존 project.glossary를 건드리지 않는다.
+        ProjectStore.save(new Project(translated.version(), translated.source(), translated.meta(), translated.videoType(),
+                translated.speakers(), translated.sttSegments(), translated.rows(), translated.ignoredSegIds(),
+                "valorant", translated.stages()), file);
+        log.clear();
+
+        Project skipped = Pipeline.run(file, () -> { throw new AssertionError("STT"); },
+                () -> { throw new AssertionError("화자 구분"); }, NO_LLM, NO_LLM, "", tmp.resolve("용어집"), (s, f) -> {});
+
+        assertEquals(List.of(), log);
+        assertEquals("valorant", skipped.glossary());
+    }
+
+    @Test
+    void cancelledTranslationClosesSharedLlmKeepsStructuredRowsAndResumes() throws Exception {
+        Path file = newProject(List.of());
+        Pipeline.Opener<LlmClient> cancelling = () -> {
+            LlmClient base = fakeSharedLlm();
+            return new LlmClient() {
+                public String name() { return base.name(); }
+                public Response complete(Request request) throws IOException, InterruptedException {
+                    if (request.jsonSchema().contains("\"ja\"")) {
+                        throw new InterruptedException("번역 취소");
+                    }
+                    return base.complete(request);
+                }
+                public void close() throws IOException { base.close(); }
+            };
+        };
+
+        assertThrows(InterruptedException.class,
+                () -> Pipeline.run(file, FakeStt::new, FakeDiar::new, cancelling, cancelling, "valorant", null, (s, f) -> {}));
+
+        assertEquals(List.of("open stt", "close stt", "open diar", "close diar", "open llm", "close llm"), log);
+        Project saved = ProjectStore.load(file);
+        assertTrue(saved.stages().get(Pipeline.ROWS).done());
+        assertFalse(saved.stages().containsKey(Pipeline.TRANSLATE));
+        assertFalse(Files.exists(file.resolveSibling(ProjectFiles.TRANSLATION)));
+        assertEquals(Arrays.asList(null, null), saved.rows().stream().map(Project.Row::ja).toList());
+        assertFalse(Pipeline.rebuildsRows(file, saved));
+        assertTrue(Pipeline.pending(file, saved, Pipeline.TRANSLATE));
+
+        log.clear();
+        Pipeline.Opener<LlmClient> resumeLlm = this::fakeSharedLlm;
+        Project resumed = Pipeline.run(file, () -> { throw new AssertionError("STT"); },
+                () -> { throw new AssertionError("화자 구분"); }, resumeLlm, resumeLlm, "valorant", null, (s, f) -> {});
+
+        assertEquals(List.of("open llm", "close llm"), log);
+        assertEquals(List.of("訳r1", "訳r2"), resumed.rows().stream().map(Project.Row::ja).toList());
+        assertTrue(resumed.stages().get(Pipeline.TRANSLATE).done());
+        assertEquals("valorant", resumed.glossary());
+    }
+
+    @Test
+    void invalidSettingsGlossaryClosesSharedStructuringLlmAndKeepsRows() throws Exception {
+        Path file = newProject(List.of());
+        Pipeline.Opener<LlmClient> shared = this::fakeSharedLlm;
+
+        assertThrows(IOException.class, () -> Pipeline.run(file, FakeStt::new, FakeDiar::new, shared, shared,
+                "missing-glossary", tmp.resolve("용어집"), (s, f) -> {}));
+
+        assertEquals(List.of("open stt", "close stt", "open diar", "close diar", "open llm", "close llm"), log);
+        Project saved = ProjectStore.load(file);
+        assertTrue(saved.stages().get(Pipeline.ROWS).done());
+        assertEquals(2, saved.rows().size());
+        assertFalse(saved.stages().containsKey(Pipeline.TRANSLATE));
+    }
+
+    @Test
+    void zeroTranslatableRowsSkipsOpeningLlmAndRecordsSettingsGlossary() throws Exception {
+        Path file = newProject(List.of());
+        Project structured = Pipeline.run(file, FakeStt::new, FakeDiar::new, this::fakeLlm, (s, f) -> {});
+        List<Project.Row> alreadyDone = List.of(
+                new Project.Row("r1", Project.RowKind.QUESTION_JA, null, null, null, "質問ですか", List.of(1), List.of()),
+                new Project.Row("r2", Project.RowKind.LINE, 1_000L, "S2", "나", "すでに翻訳済み", List.of(2), List.of()));
+        ProjectStore.save(withRows(structured, alreadyDone), file);
+        log.clear();
+
+        Project p = Pipeline.run(file, () -> { throw new AssertionError("STT"); },
+                () -> { throw new AssertionError("화자 구분"); }, NO_LLM, NO_LLM, "valorant", null, (s, f) -> {});
+
+        assertEquals(List.of(), log);
+        assertEquals(Pipeline.EMPTY_TRANSLATE_ENGINE, p.stages().get(Pipeline.TRANSLATE).engine());
+        assertEquals("valorant", p.glossary());
+        StageStore.TranslationResult t = StageStore.loadTranslation(file.resolveSibling(ProjectFiles.TRANSLATION));
+        assertEquals("valorant", t.glossary());
+        assertEquals(List.of(), t.rows());
+    }
+
+    @Test
+    void externalReviewSaveDuringTranslationRaisesConflictWithoutOverwriting() throws Exception {
+        Path file = newProject(List.of());
+        Project structured = Pipeline.run(file, FakeStt::new, FakeDiar::new, this::fakeLlm, (s, f) -> {});
+        ProjectStore.Loaded windowB = ProjectStore.loadWithStamp(file);
+        log.clear();
+
+        // 창 A가 번역만 이어 실행하는 도중 창 B가 일본어 셀과 한국어를 수정해 저장한다.
+        Pipeline.Opener<LlmClient> racingMt = () -> {
+            LlmClient base = fakeSharedLlm();
+            return new LlmClient() {
+                public String name() { return base.name(); }
+                public Response complete(Request request) throws IOException, InterruptedException {
+                    List<Project.Row> rows = new ArrayList<>(windowB.project().rows());
+                    Project.Row r0 = rows.get(0);
+                    Project.Row r1 = rows.get(1);
+                    rows.set(0, new Project.Row(r0.id(), r0.kind(), r0.startMs(), r0.speakerId(), r0.ko(), "手動翻訳",
+                            r0.segIds(), List.of()));
+                    rows.set(1, new Project.Row(r1.id(), r1.kind(), r1.startMs(), r1.speakerId(), "고친 나", r1.ja(),
+                            r1.segIds(), r1.flags()));
+                    try (ProjectLock ignored = ProjectLock.acquire(file)) {
+                        ProjectStore.saveIfUnchanged(withRows(windowB.project(), rows), file, windowB.sha256());
+                    }
+                    return base.complete(request);
+                }
+                public void close() throws IOException { base.close(); }
+            };
+        };
+
+        assertThrows(ProjectStore.ConflictException.class, () -> Pipeline.run(file,
+                () -> { throw new AssertionError("STT"); },
+                () -> { throw new AssertionError("화자 구분"); },
+                racingMt, racingMt, "valorant", null, (s, f) -> {}));
+
+        // LLM은 정상 종료되고, 창 B의 검수 저장이 덮이지 않았으며 translation.json·완료 표시도 남지 않는다.
+        assertEquals(List.of("open llm", "close llm"), log);
+        Project onDisk = ProjectStore.load(file);
+        assertEquals("手動翻訳", onDisk.rows().get(0).ja());
+        assertEquals("고친 나", onDisk.rows().get(1).ko());
+        assertNull(onDisk.rows().get(1).ja());
+        assertFalse(onDisk.stages().containsKey(Pipeline.TRANSLATE));
+        assertFalse(Files.exists(file.resolveSibling(ProjectFiles.TRANSLATION)));
+        assertTrue(onDisk.stages().get(Pipeline.ROWS).done());
+        assertEquals(structured.rows().size(), onDisk.rows().size());
+    }
+
+    @Test
+    void staleReviewSaveAfterTranslationRaisesConflictWithoutOverwriting() throws Exception {
+        Path file = newProject(List.of());
+        Pipeline.run(file, FakeStt::new, FakeDiar::new, this::fakeLlm, (s, f) -> {});
+        ProjectStore.Loaded windowB = ProjectStore.loadWithStamp(file);
+        log.clear();
+
+        // 창 A가 번역을 끝내고 저장한 뒤, 옛 스냅샷을 든 창 B가 저장하려 하면 충돌로 막힌다.
+        Pipeline.Opener<LlmClient> shared = this::fakeSharedLlm;
+        Project translated = Pipeline.run(file,
+                () -> { throw new AssertionError("STT"); },
+                () -> { throw new AssertionError("화자 구분"); },
+                shared, shared, "valorant", null, (s, f) -> {});
+        assertEquals(List.of("訳r1", "訳r2"), translated.rows().stream().map(Project.Row::ja).toList());
+
+        List<Project.Row> staleEdit = new ArrayList<>(windowB.project().rows());
+        Project.Row r0 = staleEdit.get(0);
+        staleEdit.set(0, new Project.Row(r0.id(), r0.kind(), r0.startMs(), r0.speakerId(), r0.ko(), "古い編集",
+                r0.segIds(), r0.flags()));
+
+        assertThrows(ProjectStore.ConflictException.class, () -> {
+            try (ProjectLock ignored = ProjectLock.acquire(file)) {
+                ProjectStore.saveIfUnchanged(withRows(windowB.project(), staleEdit), file, windowB.sha256());
+            }
+        });
+
+        Project onDisk = ProjectStore.load(file);
+        assertEquals(List.of("訳r1", "訳r2"), onDisk.rows().stream().map(Project.Row::ja).toList());
+        assertTrue(onDisk.stages().get(Pipeline.TRANSLATE).done());
+    }
+
+    @Test
+    void expectedStampMismatchAbortsBeforeRebuildingRowsOrOpeningEngines() throws Exception {
+        Path file = newProject(List.of());
+        Pipeline.run(file, FakeStt::new, FakeDiar::new, this::fakeLlm, (s, f) -> {});
+        Files.delete(file.resolveSibling(ProjectFiles.ROWS));
+        ProjectStore.Loaded approved = ProjectStore.loadWithStamp(file);
+        log.clear();
+
+        // 승인 뒤 다른 창이 일본어 셀을 채워 저장한다.
+        List<Project.Row> edited = new ArrayList<>(approved.project().rows());
+        Project.Row r0 = edited.get(0);
+        edited.set(0, new Project.Row(r0.id(), r0.kind(), r0.startMs(), r0.speakerId(), r0.ko(), "承認後の編集",
+                r0.segIds(), r0.flags()));
+        try (ProjectLock ignored = ProjectLock.acquire(file)) {
+            ProjectStore.saveIfUnchanged(withRows(approved.project(), edited), file, approved.sha256());
+        }
+
+        assertThrows(ProjectStore.ConflictException.class, () -> Pipeline.run(file,
+                FakeStt::new, FakeDiar::new, this::fakeSharedLlm, this::fakeSharedLlm,
+                "valorant", null, approved.sha256(), (s, f) -> {}));
+
+        assertEquals(List.of(), log);
+        assertEquals("承認後の編集", ProjectStore.load(file).rows().get(0).ja());
+        assertFalse(Files.exists(file.resolveSibling(ProjectFiles.ROWS)));
     }
 }

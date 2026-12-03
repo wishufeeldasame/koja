@@ -47,8 +47,22 @@ final class JsonFiles {
         }
     }
 
+    /** 이미 읽은 UTF-8 JSON 바이트를 파싱한다(스냅샷 해시와 파싱 대상 일치 보장). */
+    static <T> T readBytes(byte[] bytes, Path file, Class<T> type) throws IOException {
+        try {
+            return MAPPER.readValue(bytes, type);
+        } catch (JacksonException e) {
+            throw new IOException(file.getFileName() + "을(를) 읽을 수 없습니다: " + file, e);
+        }
+    }
+
     /** 임시 파일에 다 쓴 뒤 바꿔치기한다. 쓰다가 앱이 죽어도 기존 파일이 반쯤 덮이지 않는다. */
     static void write(Object value, Path file) throws IOException {
+        writeBytes(value, file);
+    }
+
+    /** 원자적 쓰기 후 실제로 기록한 UTF-8 JSON 바이트를 돌려준다. */
+    static byte[] writeBytes(Object value, Path file) throws IOException {
         Path dir = file.toAbsolutePath().getParent();
         Files.createDirectories(dir);
         Path tmp = Files.createTempFile(dir, "koja", ".json.tmp");
@@ -66,6 +80,7 @@ final class JsonFiles {
             }
             // 원자적 이동이 안 되는 파일시스템이면 AtomicMoveNotSupportedException으로 실패시킨다. 비원자적 덮어쓰기는 기존 파일을 잃을 수 있다.
             Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            return json;
         } finally {
             Files.deleteIfExists(tmp);
         }
